@@ -83,6 +83,26 @@ test("dataset marks imported expense and unresolved imported income conservative
   assert.equal(importedIncome.taxLineLabel, "");
 });
 
+test("dataset stops counting Imported categories as needs-category after tax mapping is set", () => {
+  const dataset = buildNormalizedExportDataset(buildFixture({
+    transactions: [
+      { id: "mapped-imported-expense", type: "expense", amount: 18, category_id: "imported_expense", account_id: "bank", date: "2026-04-05", description: "Mapped imported row" }
+    ],
+    categories: [
+      { id: "imported_expense", name: "Imported Expense", kind: "expense", tax_map_us: "other_expense", tax_map_ca: "" }
+    ],
+    receipts: []
+  }));
+  const row = dataset.includedRows.find((entry) => entry.id === "mapped-imported-expense");
+
+  assert.equal(dataset.totals.needsCategoryCount, 0);
+  assert.equal(row.mappingStatus, "Needs support");
+  assert.equal(row.needsCategory, false);
+  assert.equal(row.reviewFlags.includes("NC"), false);
+  assert.equal(row.reviewFlags.includes("UM"), false);
+  assert.equal(row.taxLine, "Line 27a");
+});
+
 test("dataset maps US fuel, meals, and phone rows to review lines with support flags", () => {
   const dataset = buildNormalizedExportDataset(buildFixture());
   const fuel = dataset.includedRows.find((row) => row.id === "fuel1");

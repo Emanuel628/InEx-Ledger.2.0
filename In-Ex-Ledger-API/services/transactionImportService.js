@@ -80,9 +80,13 @@ async function findDuplicateCandidates(pool, {
   amount,
   type,
   description,
+  merchantName,
+  categoryGuess,
   dateWindowDays = 2
 }) {
   const normalized = normalizeDescription(description);
+  const normalizedMerchant = normalizeDescription(merchantName);
+  const normalizedCategoryGuess = normalizeDescription(categoryGuess);
   if (!date || !amount || !type) return [];
 
   const lowerDate = addDays(date, -Math.abs(dateWindowDays));
@@ -91,7 +95,7 @@ async function findDuplicateCandidates(pool, {
   const params = [businessId, accountId || null, lowerDate, upperDate, amount, type];
 
   const result = await pool.query(
-    `SELECT id, description, date, amount, type
+    `SELECT id, description, date, amount, type, merchant_name, category_guess
        FROM transactions
       WHERE business_id = $1
         AND deleted_at IS NULL
@@ -105,22 +109,45 @@ async function findDuplicateCandidates(pool, {
   );
 
   if (!normalized) {
-    return result.rows.filter((row) => row.date && row.date.toString().slice(0, 10) === date);
+    return result.rows.filter((row) => {
+      const sameDate = row.date && row.date.toString().slice(0, 10) === date;
+      if (!sameDate) return false;
+      if (!normalizedMerchant) return true;
+      const rowMerchant = normalizeDescription(row.merchant_name);
+      const rowCategoryGuess = normalizeDescription(row.category_guess);
+      return Boolean(
+        normalizedMerchant &&
+        rowMerchant === normalizedMerchant &&
+        (!normalizedCategoryGuess || rowCategoryGuess === normalizedCategoryGuess)
+      );
+    });
   }
 
   return result.rows.filter((row) => {
     const rowNorm = normalizeDescription(row.description);
-    if (!rowNorm) return false;
-    if (rowNorm === normalized) return true;
-    const shorter = rowNorm.length < normalized.length ? rowNorm : normalized;
-    const longer = rowNorm.length < normalized.length ? normalized : rowNorm;
-    if (shorter.length >= 6 && longer.includes(shorter)) return true;
-    const a = rowNorm.split(" ").filter(Boolean);
-    const b = normalized.split(" ").filter(Boolean);
-    if (!a.length || !b.length) return false;
-    const setA = new Set(a);
-    const overlap = b.filter((tok) => setA.has(tok)).length;
-    return overlap / Math.max(a.length, b.length) >= 0.6;
+    if (rowNorm) {
+      if (rowNorm === normalized) return true;
+      const shorter = rowNorm.length < normalized.length ? rowNorm : normalized;
+      const longer = rowNorm.length < normalized.length ? normalized : rowNorm;
+      if (shorter.length >= 6 && longer.includes(shorter)) return true;
+      const a = rowNorm.split(" ").filter(Boolean);
+      const b = normalized.split(" ").filter(Boolean);
+      if (a.length && b.length) {
+        const setA = new Set(a);
+        const overlap = b.filter((tok) => setA.has(tok)).length;
+        if (overlap / Math.max(a.length, b.length) >= 0.6) return true;
+      }
+    }
+
+    const sameDate = row.date && row.date.toString().slice(0, 10) === date;
+    const rowMerchant = normalizeDescription(row.merchant_name);
+    const rowCategoryGuess = normalizeDescription(row.category_guess);
+    return Boolean(
+      sameDate &&
+      normalizedMerchant &&
+      rowMerchant === normalizedMerchant &&
+      (!normalizedCategoryGuess || rowCategoryGuess === normalizedCategoryGuess)
+    );
   });
 }
 

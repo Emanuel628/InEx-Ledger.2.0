@@ -330,6 +330,8 @@ async function countImportableCsvRows(rows, cols, options = {}) {
         amount: preview.amount,
         type: preview.type,
         description: preview.description,
+        merchantName: preview.merchantName,
+        categoryGuess: preview.categoryGuess,
         dateWindowDays: 2
       });
 
@@ -343,7 +345,9 @@ async function countImportableCsvRows(rows, cols, options = {}) {
       date: preview.date,
       amount: preview.amount,
       type: preview.type,
-      description: preview.description
+      description: preview.description,
+      merchantName: preview.merchantName,
+      categoryGuess: preview.categoryGuess
     });
     importableRows += 1;
   }

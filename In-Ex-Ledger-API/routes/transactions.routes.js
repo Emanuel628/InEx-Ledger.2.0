@@ -1668,6 +1668,8 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
           amount,
           type,
           description,
+          merchantName,
+          categoryGuess,
           dateWindowDays: 2
         });
         if (candidates.length > 0) {

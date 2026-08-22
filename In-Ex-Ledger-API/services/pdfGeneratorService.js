@@ -416,12 +416,18 @@ function statusNeedsSupport(status) {
   );
 }
 
-function inferCategorySlug(txn, category, nature) {
+function inferCategorySlug(txn, category, nature, regionCode) {
   const categoryName = normalizeExportCategoryName(category);
   if (!categoryName) return nature === "business_income" ? "needs_category" : "needs_category";
   const normalizedName = categoryName.toLowerCase();
-  if (/^imported expense/i.test(categoryName)) return "needs_category";
-  if (/^imported income/i.test(categoryName)) return "needs_category";
+  const region = normalizeRegionCode(regionCode);
+  const explicitTaxMap = region === "CA"
+    ? String(category?.tax_map_ca || "").trim()
+    : String(category?.tax_map_us || "").trim();
+  if (/^imported expense/i.test(categoryName) && !explicitTaxMap) return "needs_category";
+  if (/^imported income/i.test(categoryName) && !explicitTaxMap) return "needs_category";
+  if (/^imported expense/i.test(categoryName)) return "other_expense";
+  if (/^imported income/i.test(categoryName)) return "other_business_income";
   const fromName = resolveCategorySlugFromName(categoryName);
   if (fromName) return fromName;
   const text = `${normalizedName} ${buildTransactionText(txn).toLowerCase()}`;
@@ -498,7 +504,7 @@ function deriveBusinessAmounts(txn, category, options = {}) {
   const gstHstRegistered = coerceBoolean(options.gstHstRegistered);
   const gstHstMethod = String(options.gstHstMethod || "regular").toLowerCase();
   const taxAmount = resolveIndirectTaxAmount(txn);
-  const categorySlug = inferCategorySlug(txn, category, classifyTransactionNature(txn, category));
+  const categorySlug = inferCategorySlug(txn, category, classifyTransactionNature(txn, category), region);
 
   let netAmount = amount;
 
@@ -561,7 +567,7 @@ function deriveBusinessAmounts(txn, category, options = {}) {
 function buildTransactionStatus(txn, category, context = {}) {
   const region = normalizeRegionCode(context.region);
   const nature = classifyTransactionNature(txn, category);
-  const categorySlug = inferCategorySlug(txn, category, nature);
+  const categorySlug = inferCategorySlug(txn, category, nature, region);
   const taxLineDisplay = resolveTaxLineFromCategory({ categorySlug, category, region });
   const isIncome = String(txn?.type || "").toLowerCase() === "income";
   const isExpense = !isIncome;
@@ -571,6 +577,7 @@ function buildTransactionStatus(txn, category, context = {}) {
   const importedIncome = /^imported income/i.test(normalizeExportCategoryName(category));
   const importedExpense = /^imported expense/i.test(normalizeExportCategoryName(category));
   const missingCategoryId = !(txn?.category_id || txn?.categoryId);
+  const mappedImportedCategory = (importedIncome || importedExpense) && Boolean(taxLineDisplay);
   const duplicate = context.duplicateKeys?.get(normalizeDuplicateKey(txn)) > 1;
   const personalUsePct = Number(txn?.personal_use_pct ?? txn?.personalUsePct) || 0;
   const currencyCode = String(txn?.currency || "").toUpperCase();
@@ -587,11 +594,11 @@ function buildTransactionStatus(txn, category, context = {}) {
   let taxMapStatus = taxLineDisplay ? "mapped" : "unmapped";
   let supportStatus = "ready";
 
-  if (missingCategoryId || importedExpense || importedIncome || categorySlug === "needs_category") {
+  if (missingCategoryId || ((importedExpense || importedIncome) && !mappedImportedCategory) || categorySlug === "needs_category") {
     categoryStatus = "needs_category";
     flags.push("NC");
   }
-  if ((importedExpense || (missingCategoryId && isExpense)) && !flags.includes("UM")) {
+  if (((importedExpense && !mappedImportedCategory) || (missingCategoryId && isExpense)) && !flags.includes("UM")) {
     flags.push("UM");
   }
   if (!String(txn?.description || txn?.note || "").trim()) flags.push("MD");

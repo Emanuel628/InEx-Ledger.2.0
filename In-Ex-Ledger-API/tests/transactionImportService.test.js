@@ -124,6 +124,44 @@ test("findDuplicateCandidates falls back to exact date match when description is
   assert.equal(candidates.length, 1);
 });
 
+test("findDuplicateCandidates matches encrypted CSV rows by merchant and category metadata", async () => {
+  const existing = [
+    {
+      id: "encrypted-csv-row",
+      description: null,
+      date: "2026-05-10",
+      amount: 44.25,
+      type: "expense",
+      merchant_name: "Adobe Systems",
+      category_guess: "Software"
+    },
+    {
+      id: "same-merchant-different-day",
+      description: null,
+      date: "2026-05-11",
+      amount: 44.25,
+      type: "expense",
+      merchant_name: "Adobe Systems",
+      category_guess: "Software"
+    }
+  ];
+  const pool = makeFakePool(existing);
+
+  const candidates = await findDuplicateCandidates(pool, {
+    businessId: "biz",
+    accountId: "acct",
+    date: "2026-05-10",
+    amount: 44.25,
+    type: "expense",
+    description: "Adobe Creative Cloud",
+    merchantName: "Adobe Systems",
+    categoryGuess: "Software",
+    dateWindowDays: 2
+  });
+
+  assert.deepEqual(candidates.map((row) => row.id), ["encrypted-csv-row"]);
+});
+
 test("revertImportBatch updates transactions and import row in one transaction", async () => {
   const pool = makeTransactionalPool();
 
