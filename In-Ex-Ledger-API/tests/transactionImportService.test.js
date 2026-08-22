@@ -7,7 +7,7 @@ const {
   findDuplicateCandidates,
   revertImportBatch,
   normalizeDescription,
-  __private: { addDays, normalizeSource }
+  __private: { addDays, normalizeDateValue, normalizeSource }
 } = require("../services/transactionImportService.js");
 
 function makeFakePool(rows = []) {
@@ -65,6 +65,11 @@ test("normalizeDescription strips punctuation and lowercases", () => {
 test("addDays shifts ISO date forward and backward", () => {
   assert.equal(addDays("2026-05-10", 2), "2026-05-12");
   assert.equal(addDays("2026-05-10", -3), "2026-05-07");
+});
+
+test("normalizeDateValue preserves ISO dates from PostgreSQL Date objects", () => {
+  assert.equal(normalizeDateValue(new Date("2026-05-10T00:00:00.000Z")), "2026-05-10");
+  assert.equal(normalizeDateValue("2026-05-10T00:00:00.000Z"), "2026-05-10");
 });
 
 test("normalizeSource defaults unknown values to csv", () => {
@@ -129,7 +134,7 @@ test("findDuplicateCandidates matches encrypted CSV rows by merchant and categor
     {
       id: "encrypted-csv-row",
       description: null,
-      date: "2026-05-10",
+      date: new Date("2026-05-10T00:00:00.000Z"),
       amount: 44.25,
       type: "expense",
       merchant_name: "Adobe Systems",

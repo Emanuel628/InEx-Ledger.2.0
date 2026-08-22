@@ -23,6 +23,14 @@ function addDays(dateStr, days) {
   return d.toISOString().slice(0, 10);
 }
 
+function normalizeDateValue(value) {
+  if (!value) return "";
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    return value.toISOString().slice(0, 10);
+  }
+  return String(value).slice(0, 10);
+}
+
 async function createImportBatch(pool, {
   businessId,
   accountId,
@@ -110,7 +118,7 @@ async function findDuplicateCandidates(pool, {
 
   if (!normalized) {
     return result.rows.filter((row) => {
-      const sameDate = row.date && row.date.toString().slice(0, 10) === date;
+      const sameDate = normalizeDateValue(row.date) === date;
       if (!sameDate) return false;
       if (!normalizedMerchant) return true;
       const rowMerchant = normalizeDescription(row.merchant_name);
@@ -139,7 +147,7 @@ async function findDuplicateCandidates(pool, {
       }
     }
 
-    const sameDate = row.date && row.date.toString().slice(0, 10) === date;
+    const sameDate = normalizeDateValue(row.date) === date;
     const rowMerchant = normalizeDescription(row.merchant_name);
     const rowCategoryGuess = normalizeDescription(row.category_guess);
     return Boolean(
@@ -272,5 +280,5 @@ module.exports = {
   getImportBatch,
   revertImportBatch,
   normalizeDescription,
-  __private: { addDays, normalizeSource }
+  __private: { addDays, normalizeDateValue, normalizeSource }
 };
