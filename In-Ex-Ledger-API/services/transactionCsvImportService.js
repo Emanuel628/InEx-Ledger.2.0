@@ -282,6 +282,35 @@ function isPlannedCsvDuplicate(plannedRows, candidate, dateWindowDays = 2) {
   });
 }
 
+function resolveCsvImportReviewStatus(detectedCategory) {
+  const reason = String(detectedCategory?.reason || "").trim().toLowerCase();
+  const confidence = String(detectedCategory?.confidence || "").trim().toLowerCase();
+  const categoryName = String(detectedCategory?.categoryName || "").trim();
+  const reviewReasons = new Set([
+    "fallback_imported",
+    "refund_reversal_review",
+    "review_only_pattern",
+    "ambiguous_retailer",
+    "card_issuer_payment",
+    "p2p_review_pattern",
+    "tax_liability_review",
+    "government_tax_review"
+  ]);
+
+  if (/^imported (income|expense)$/i.test(categoryName)) return "needs_review";
+  if (reviewReasons.has(reason)) return "needs_review";
+  if (reason === "category_guess_exact" && detectedCategory?.hasTaxMap === false) {
+    return "needs_review";
+  }
+  if (["mapping_rule", "category_guess_exact", "merchant_history", "description_history"].includes(reason)) {
+    return "matched";
+  }
+  if (reason === "canonical_rule" && ["high", "medium"].includes(confidence)) {
+    return "matched";
+  }
+  return "needs_review";
+}
+
 async function countImportableCsvRows(rows, cols, options = {}) {
   const {
     client,
@@ -364,5 +393,6 @@ module.exports = {
   extractRowData,
   parseImportDateRange,
   isPlannedCsvDuplicate,
+  resolveCsvImportReviewStatus,
   countImportableCsvRows
 };

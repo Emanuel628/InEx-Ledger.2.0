@@ -84,6 +84,7 @@ const {
   detectColumns,
   extractRowData,
   parseImportDateRange,
+  resolveCsvImportReviewStatus,
   countImportableCsvRows
 } = require("../services/transactionCsvImportService.js");
 
@@ -1711,6 +1712,7 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
 
       const storedDescription = buildStoredDescriptionColumns(description);
       const taxTreatment = type === "income" ? "income" : "operating";
+      const reviewStatus = resolveCsvImportReviewStatus(detectedCategory);
 
       try {
         await client.query(
@@ -1718,8 +1720,8 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
             (id, business_id, account_id, category_id, amount, type, cleared, description, description_encrypted,
              date, merchant_name, category_guess, currency, tax_treatment, review_status, converted_amount, import_batch_id, import_source,
              category_mapping_reason, category_mapping_confidence, category_mapping_rule_id)
-           VALUES ($1, $2, $3, $4, $5, $6, true, $7, $8, $9, $10, $11, $12, $13, 'needs_review', $5, $14, 'csv',
-                   $15, $16, $17)`,
+           VALUES ($1, $2, $3, $4, $5, $6, true, $7, $8, $9, $10, $11, $12, $13, $14, $5, $15, 'csv',
+                   $16, $17, $18)`,
           [
             crypto.randomUUID(),
             businessId,
@@ -1734,6 +1736,7 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
             categoryGuess || null,
             fallbackCurrency,
             taxTreatment,
+            reviewStatus,
             batch.id,
             mappingMeta.mappingReason,
             mappingMeta.mappingConfidence,

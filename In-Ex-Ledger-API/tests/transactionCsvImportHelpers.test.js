@@ -10,7 +10,8 @@ const {
   parseCsv,
   detectColumns,
   extractRowData,
-  parseImportDateRange
+  parseImportDateRange,
+  resolveCsvImportReviewStatus
 } = require("../services/transactionCsvImportService.js");
 
 function loadTransactionRouteModule() {
@@ -170,6 +171,34 @@ test("extractRowData combines split bank description fields before categorizatio
 
   assert.equal(parsed.description, "POS PURCHASE MICROSOFT 365 ANNUAL SUBSCRIPTION");
   assert.equal(parsed.merchantName, "microsoft annual subscription");
+});
+
+test("resolveCsvImportReviewStatus auto-matches confident CSV category assignments", () => {
+  assert.equal(resolveCsvImportReviewStatus({
+    categoryName: "Office Supplies",
+    reason: "category_guess_exact",
+    confidence: "high",
+    hasTaxMap: true
+  }), "matched");
+  assert.equal(resolveCsvImportReviewStatus({
+    categoryName: "Software & Subscriptions",
+    reason: "canonical_rule",
+    confidence: "medium"
+  }), "matched");
+});
+
+test("resolveCsvImportReviewStatus keeps ambiguous CSV rows in manual review", () => {
+  assert.equal(resolveCsvImportReviewStatus({
+    categoryName: "Imported Expense",
+    reason: "fallback_imported",
+    confidence: "low"
+  }), "needs_review");
+  assert.equal(resolveCsvImportReviewStatus({
+    categoryName: "Custom Import Category",
+    reason: "category_guess_exact",
+    confidence: "high",
+    hasTaxMap: false
+  }), "needs_review");
 });
 
 test("resolveCanonicalCategoryTemplate uses seeded tax maps for known US categories", () => {

@@ -1029,6 +1029,16 @@ function categoryExists(categoryLookup, kind, name) {
   return categoryLookup.has(`${kind}::${String(name || "").trim().toLowerCase()}`);
 }
 
+function findExactCategoryGuess(categoryLookup, kind, categoryGuess, region) {
+  const category = categoryLookup.get(`${kind}::${String(categoryGuess || "").trim().toLowerCase()}`);
+  if (!category?.name || isImportedPlaceholderCategory(category.name)) return null;
+  const taxKey = String(region || "").toUpperCase() === "CA" ? "tax_map_ca" : "tax_map_us";
+  return {
+    name: category.name,
+    hasTaxMap: Boolean(String(category[taxKey] || category.taxLabel || category.tax_label || "").trim())
+  };
+}
+
 // Below this length, a keyword's despaced form is common enough to turn up
 // by pure accident inside an unrelated word (e.g. "irs" inside "first", "cra"
 // inside "aircraft", "gas" inside "Vegas", "esso" inside "espresso", "xero"
@@ -1263,6 +1273,16 @@ function createTransactionCategorizer({ categories = [], region = "US", historyR
         categoryName: getImportedFallbackCategoryName(kind),
         reason: "government_tax_review",
         confidence: "low"
+      };
+    }
+
+    const exactCategoryGuess = findExactCategoryGuess(categoryLookup, kind, categoryGuess, region);
+    if (exactCategoryGuess) {
+      return {
+        categoryName: exactCategoryGuess.name,
+        reason: "category_guess_exact",
+        confidence: "high",
+        hasTaxMap: exactCategoryGuess.hasTaxMap
       };
     }
 

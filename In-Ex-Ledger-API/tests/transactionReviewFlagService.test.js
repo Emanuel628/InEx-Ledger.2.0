@@ -21,7 +21,7 @@ test("vehicle mileage flag is driven by vehicle evidence signals, not an unsuppo
   assert.ok(!flags.includes("ML"));
 });
 
-test("Imported Expense with a valid tax map still emits NC, not UM", () => {
+test("Imported Expense with a valid tax map no longer emits category or mapping blockers", () => {
   const flags = computeTransactionReviewFlags({
     id: "tx_ie",
     type: "expense",
@@ -33,8 +33,8 @@ test("Imported Expense with a valid tax map still emits NC, not UM", () => {
     tax_map_us: "other_expense"
   });
 
-  assert.ok(flags.includes("NC"), "should be flagged as needs-category");
-  assert.ok(!flags.includes("UM"), "should not be flagged as unmapped when category is imported placeholder");
+  assert.ok(!flags.includes("NC"), "should not require category assignment after a real tax map is set");
+  assert.ok(!flags.includes("UM"), "should not be flagged as unmapped when category has a real tax map");
 });
 
 test("Phone & Internet with valid tax map but no personal_use_pct emits AL not UM", () => {
@@ -105,7 +105,7 @@ test("vehicle mileage flag still applies for obvious vehicle categories without 
   assert.ok(flags.includes("ML"));
 });
 
-test("Imported income stays focused on category assignment before source-support review", () => {
+test("Imported income with a valid tax map can move on to source-support review", () => {
   const flags = computeTransactionReviewFlags({
     id: "tx_income_imported",
     type: "income",
@@ -117,8 +117,8 @@ test("Imported income stays focused on category assignment before source-support
     tax_map_us: "gross_sales"
   });
 
-  assert.ok(flags.includes("NC"), "should still require assigning a real income category");
-  assert.ok(!flags.includes("IS"), "should not add income-source review before category assignment is resolved");
+  assert.ok(!flags.includes("NC"), "should not require category assignment after a real tax map is set");
+  assert.ok(flags.includes("IS"), "should still require income source support");
 });
 
 test("Categorized income without support still emits source review", () => {

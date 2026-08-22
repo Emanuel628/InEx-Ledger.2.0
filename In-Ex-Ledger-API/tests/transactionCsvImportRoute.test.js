@@ -90,11 +90,11 @@ function loadTransactionsRouterWithState() {
           merchant_name: params[9],
           category_guess: params[10],
           tax_treatment: params[12],
-          import_batch_id: params[13],
-          category_mapping_reason: params[14],
-          category_mapping_confidence: params[15],
-          category_mapping_rule_id: params[16],
-          review_status: /'needs_review'/i.test(sql) ? "needs_review" : null
+          review_status: params[13],
+          import_batch_id: params[14],
+          category_mapping_reason: params[15],
+          category_mapping_confidence: params[16],
+          category_mapping_rule_id: params[17]
         });
         return { rows: [], rowCount: 1 };
       }
@@ -375,11 +375,19 @@ test("POST /api/transactions/import/csv maps the real merchant set through the l
   assert.ok(state.insertedTransactions.length > 0);
   for (const row of state.insertedTransactions) {
     assert.equal(
-      row.review_status,
-      "needs_review",
-      `CSV-imported row for '${row.merchant_name}' (mapping confidence: ${row.category_mapping_confidence}) must land as needs_review regardless of mapping confidence, and must never be auto-set to ready/matched/locked`
+      ["matched", "needs_review"].includes(row.review_status),
+      true,
+      `CSV-imported row for '${row.merchant_name}' must land in a valid import review state`
     );
   }
+  assert.ok(
+    state.insertedTransactions.some((row) => row.review_status === "matched"),
+    "confident CSV category mappings should not all be forced into manual review"
+  );
+  assert.ok(
+    state.insertedTransactions.some((row) => row.review_status === "needs_review"),
+    "low-confidence CSV mappings should still be reviewed"
+  );
 });
 
 test("POST /api/transactions/import/csv uses split bank descriptions for live category mapping", async () => {

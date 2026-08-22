@@ -149,6 +149,44 @@ test("categorizer does not use the raw category_guess field as keyword text", ()
   assert.equal(result.reason, "fallback_imported");
 });
 
+test("categorizer trusts exact category guesses that match the active chart", () => {
+  const categorize = createTransactionCategorizer({
+    categories: makeCategories("US").map((category) => (
+      category.name === "Supplies" ? { ...category, tax_map_us: "supplies" } : category
+    )),
+    region: "US"
+  });
+
+  const result = categorize({
+    type: "expense",
+    description: "Generic debit memo",
+    merchantName: "Plain Vendor",
+    categoryGuess: "Supplies"
+  });
+
+  assert.equal(result.categoryName, "Supplies");
+  assert.equal(result.reason, "category_guess_exact");
+  assert.equal(result.confidence, "high");
+  assert.equal(result.hasTaxMap, true);
+});
+
+test("categorizer keeps danger-pattern rows in review even with exact category guesses", () => {
+  const categorize = createTransactionCategorizer({
+    categories: makeCategories("US"),
+    region: "US"
+  });
+
+  const result = categorize({
+    type: "expense",
+    description: "ONLINE PAYMENT THANK YOU",
+    merchantName: "Chase",
+    categoryGuess: "Office Supplies"
+  });
+
+  assert.equal(result.categoryName, "Imported Expense");
+  assert.equal(result.reason, "review_only_pattern");
+});
+
 test("categorizer applies persisted business mapping rules before history and generic rules", () => {
   const categorize = createTransactionCategorizer({
     categories: makeCategories("US"),

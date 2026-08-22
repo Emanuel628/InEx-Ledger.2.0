@@ -109,6 +109,7 @@ const CATEGORY_REASON_LABELS = {
   mapping_rule: "Matched one of your saved mapping rules",
   merchant_history: "Learned from how you categorized this merchant before",
   description_history: "Learned from similar past descriptions",
+  category_guess_exact: "Used the exact category supplied by the import file",
   canonical_rule: "Matched a built-in merchant keyword rule",
   review_only_pattern: "Matched a pattern that always needs a human check",
   ambiguous_retailer: "This merchant sells too many different things to guess a category",
