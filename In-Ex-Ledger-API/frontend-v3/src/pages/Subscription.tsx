@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { AlertTriangle, Building2, CalendarDays, CheckCircle2, CreditCard, Download, ExternalLink, ReceiptText, X } from 'lucide-react'
+import { AlertTriangle, CalendarDays, CheckCircle2, CreditCard, Download, ExternalLink, ReceiptText, X } from 'lucide-react'
 import type { PageProps } from '../App'
 import AppShell from '../components/AppShell'
 import { usePlan } from '../context/PlanContext'
@@ -116,7 +116,7 @@ function Subscription(props: PageProps) {
   const currentPlanName = isProActive ? 'Pro' : 'Basic'
   const planStatus = formatPlanStatus(subscription, isProActive)
   const periodSummary = formatPeriodSummary(subscription, isProActive)
-  const billingIntervalLabel = isProActive ? formatBillingInterval(subscription?.billingInterval || interval) : 'No billing'
+  const billingIntervalLabel = formatBillingInterval(subscription?.billingInterval || interval)
   const primaryAction = resolvePrimaryBillingAction({
     canResume,
     canSwitchIntervalDirectly,
@@ -240,7 +240,7 @@ function Subscription(props: PageProps) {
           <div>
             <p className="eyebrow">Billing</p>
             <h1>Plan and billing</h1>
-            <p>Review the workspace plan, billing period, payment method, and subscription invoices.</p>
+            <p>{loadingData ? 'Loading billing details.' : isProActive ? 'Review renewal, payment method, and subscription invoices.' : 'Manage your plan from one place.'}</p>
           </div>
         </section>
 
@@ -267,7 +267,43 @@ function Subscription(props: PageProps) {
           </section>
         ) : null}
 
-        <section className="billing-focus-grid" aria-busy={loadingData}>
+        {loadingData ? (
+          <section className="subscription-upgrade-panel" aria-busy="true">
+            <div className="subscription-upgrade-copy">
+              <p className="eyebrow">Plan</p>
+              <h2>Loading plan</h2>
+              <p>Checking the current subscription state for this workspace.</p>
+            </div>
+          </section>
+        ) : !isProActive ? (
+          <section className="subscription-upgrade-panel" aria-busy={loadingData}>
+            <div className="subscription-upgrade-copy">
+              <p className="eyebrow">Plan</p>
+              <h2>You're on Basic</h2>
+              <p>50 transactions and 25 receipt uploads a month. Pro removes those limits and adds automation and tax-ready exports.</p>
+            </div>
+
+            <div className="subscription-upgrade-controls">
+              <div className="subscription-interval-toggle" role="group" aria-label="Billing interval">
+                <button className={interval === 'monthly' ? 'is-selected' : ''} type="button" onClick={() => chooseBillingInterval('monthly')}>
+                  Monthly
+                  <strong>{formatPlanPrice(pricing, 'monthly')}<span>{formatPlanPeriod('monthly')}</span></strong>
+                </button>
+                <button className={interval === 'yearly' ? 'is-selected' : ''} type="button" onClick={() => chooseBillingInterval('yearly')}>
+                  Yearly
+                  <strong>{formatPlanPrice(pricing, 'yearly')}<span>{formatPlanPeriod('yearly')}</span></strong>
+                </button>
+              </div>
+
+              <button className="primary-button" type="button" disabled={working || loadingData} onClick={() => void handleCheckout()}>
+                <CreditCard size={18} />
+                {working ? 'Opening checkout' : 'Upgrade to Pro'}
+              </button>
+            </div>
+          </section>
+        ) : (
+          <>
+            <section className="billing-focus-grid" aria-busy={loadingData}>
           <article className="billing-hero-card">
             <div className="billing-card-icon" aria-hidden="true">
               <CreditCard size={24} />
@@ -336,19 +372,6 @@ function Subscription(props: PageProps) {
               View invoices
             </button>
           </article>
-
-          <article className="billing-action-card">
-            <div className="billing-card-icon" aria-hidden="true">
-              <Building2 size={20} />
-            </div>
-            <div>
-              <strong>Business workspaces</strong>
-              <p>Review active workspaces and Pro add-on capacity.</p>
-            </div>
-            <button className="secondary-button" type="button" onClick={() => props.onNavigate('BusinessWorkspaces')}>
-              Manage workspaces
-            </button>
-          </article>
         </section>
 
         <section className="subscription-plan-panel">
@@ -404,7 +427,7 @@ function Subscription(props: PageProps) {
           </div>
         </section>
 
-        {isProActive && !canResume ? (
+        {!canResume ? (
           <section className="subscription-danger-panel">
             <div className="danger-icon" aria-hidden="true">
               <AlertTriangle size={18} />
@@ -419,8 +442,7 @@ function Subscription(props: PageProps) {
           </section>
         ) : null}
 
-        {isProActive ? (
-          <section className="table-panel" id="subscriptionInvoices">
+            <section className="table-panel" id="subscriptionInvoices">
             <div className="table-panel-header">
               <div>
                 <h2>Invoice history</h2>
@@ -462,7 +484,8 @@ function Subscription(props: PageProps) {
               </table>
             </div>
           </section>
-        ) : null}
+          </>
+        )}
       </main>
 
       {showCancelModal ? (
