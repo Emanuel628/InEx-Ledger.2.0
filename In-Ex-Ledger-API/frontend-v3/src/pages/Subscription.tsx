@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { AlertTriangle, CheckCircle2, CreditCard, Download, ExternalLink, X } from 'lucide-react'
+import { AlertTriangle, Building2, CalendarDays, CheckCircle2, CreditCard, Download, ExternalLink, ReceiptText, X } from 'lucide-react'
 import type { PageProps } from '../App'
 import AppShell from '../components/AppShell'
 import { usePlan } from '../context/PlanContext'
@@ -18,6 +18,7 @@ import {
   type BillingOverview,
   type BillingPaymentMethod,
   type BillingPricing,
+  type BillingSubscription,
 } from '../lib/billingApi'
 import { downloadCsv } from '../lib/browserDownload'
 import { BASIC_LIMITS_NOTE, formatPlanPeriod, formatPlanPrice } from '../lib/planContent'
@@ -56,10 +57,8 @@ function Subscription(props: PageProps) {
   }, [])
 
   // Stripe's webhook can land a beat after the success redirect, so a plain
-  // "did it work?" reload right after checkout can still show Free/Trial and
-  // spook the user into refreshing. Poll briefly instead of trusting the very
-  // first read. This uses its own lightweight fetch (not refreshSubscription,
-  // which toggles loadingData and would flicker the plan cards every pass).
+  // reload right after checkout can still show stale plan state. Poll briefly
+  // instead of trusting the first read.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
     const checkoutState = params.get('checkout')
@@ -89,7 +88,7 @@ function Subscription(props: PageProps) {
             break
           }
         } catch {
-          // Keep polling -- a transient failure here shouldn't cut the wait short.
+          // A transient failure here should not stop checkout confirmation.
         }
         if (cancelled) return
         if (attempt < maxAttempts - 1) {
@@ -102,30 +101,31 @@ function Subscription(props: PageProps) {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [refreshPlanContext])
 
   const subscription = overview?.subscription
-  // Whether Pro is active is read from the shared plan/entitlement model
-  // (usePlan) rather than comparing subscription.effectiveTier === 'v1'
-  // directly, so this page can never drift from what the backend actually
-  // enforces.
   const isProActive = Boolean(isPro && (subscription?.isPaid || subscription?.isTrialing))
   const canResume = Boolean(subscription?.cancelAtPeriodEnd || subscription?.isCanceledWithRemainingAccess || subscription?.isTrialDowngradedToFree)
-  // Only route to "Open Stripe billing" when a real Stripe subscription (paid,
-  // or already checked out and still within its Stripe trial window) exists.
-  // A trialing user with no Stripe subscription yet counts as Pro-tier access
-  // (isProActive) but has no Stripe customer, so routing them here too made
-  // the primary CTA an always-disabled portal button (portalAvailable
-  // requires a Stripe customer) instead of Checkout -- meaning every new
-  // trial user could never actually start Stripe checkout.
   const shouldManageExistingSubscription = Boolean((subscription?.isPaid || subscription?.stripeSubscriptionId) && !canResume)
   const needsBillingPortal = ['past_due', 'unpaid'].includes(String(subscription?.effectiveStatus || subscription?.status || '').toLowerCase())
-  // An active, non-canceled Pro subscriber picking a different interval than
-  // the one they're actually on switches directly (see handleSwitchInterval)
-  // instead of going through Checkout or the generic Stripe portal.
   const canSwitchIntervalDirectly = Boolean(
     isProActive && shouldManageExistingSubscription && subscription?.billingInterval && interval !== subscription.billingInterval
   )
+  const invoices = overview?.invoices || []
+  const paymentMethod = overview?.paymentMethod
+  const currentPlanName = isProActive ? 'Pro' : 'Basic'
+  const planStatus = formatPlanStatus(subscription, isProActive)
+  const periodSummary = formatPeriodSummary(subscription, isProActive)
+  const billingIntervalLabel = isProActive ? formatBillingInterval(subscription?.billingInterval || interval) : 'No billing'
+  const primaryAction = resolvePrimaryBillingAction({
+    canResume,
+    canSwitchIntervalDirectly,
+    isProActive,
+    needsBillingPortal,
+    shouldManageExistingSubscription,
+    subscription,
+    interval,
+  })
 
   async function handleCheckout() {
     setWorking(true)
@@ -219,9 +219,6 @@ function Subscription(props: PageProps) {
     }
   }
 
-  const invoices = overview?.invoices || []
-  const paymentMethod = overview?.paymentMethod
-
   function downloadInvoicesCsv() {
     const rows = [
       ['Invoice', 'Date', 'Status', 'Total', 'Currency'],
@@ -241,26 +238,11 @@ function Subscription(props: PageProps) {
       <main className="transactions-page subscription-page-v3">
         <section className="page-heading">
           <div>
-            <p className="eyebrow">Manage plan</p>
-            <h1>Manage plan</h1>
-            <p>Pick the plan that fits this workspace.</p>
+            <p className="eyebrow">Billing</p>
+            <h1>Plan and billing</h1>
+            <p>Review the workspace plan, billing period, payment method, and subscription invoices.</p>
           </div>
         </section>
-
-        {!loadingData ? (
-          <p className="subscription-status-line">
-            {isProActive ? (
-              <>
-                You're on the <strong>Pro</strong> plan
-                {subscription?.currentPeriodEnd ? (
-                  <> · {subscription?.cancelAtPeriodEnd ? 'ends' : 'renews'} {formatSubscriptionDate(subscription.currentPeriodEnd)}</>
-                ) : null}
-              </>
-            ) : (
-              <>You're on the <strong>Basic</strong> plan.</>
-            )}
-          </p>
-        ) : null}
 
         {confirmingCheckout ? (
           <section className="top-alert checkout-confirm-banner" role="status">
@@ -285,88 +267,160 @@ function Subscription(props: PageProps) {
           </section>
         ) : null}
 
-        <section className="pricing-grid">
-          <article className="pricing-card">
-            <div>
-              <h2>Basic</h2>
-              <strong>$0</strong>
-              <p>{BASIC_LIMITS_NOTE}</p>
+        <section className="billing-focus-grid" aria-busy={loadingData}>
+          <article className="billing-hero-card">
+            <div className="billing-card-icon" aria-hidden="true">
+              <CreditCard size={24} />
             </div>
-            {loadingData ? null : !isProActive ? (
-              <span className="status-pill status-income">Current plan</span>
-            ) : !canResume ? (
-              <button className="secondary-button" type="button" disabled={working} onClick={() => setShowCancelModal(true)}>
-                Keep Basic
-              </button>
-            ) : null}
+            <div>
+              <p className="eyebrow">Current plan</p>
+              <h2>{loadingData ? 'Loading plan' : currentPlanName}</h2>
+              <p>{loadingData ? 'Checking your subscription state.' : planStatus}</p>
+            </div>
+            <div className="billing-hero-actions">
+              {!loadingData ? (
+                <span className={`status-pill ${isProActive ? 'status-income' : 'status-draft'}`}>
+                  {currentPlanName}
+                </span>
+              ) : null}
+              {primaryAction ? (
+                <button
+                  className="primary-button"
+                  type="button"
+                  disabled={working || loadingData || (primaryAction.requiresPortal && !overview?.portalAvailable)}
+                  onClick={() => void handleCheckout()}
+                >
+                  <CreditCard size={18} />
+                  {working ? primaryAction.workingLabel : primaryAction.label}
+                </button>
+              ) : null}
+            </div>
           </article>
 
-          <article className="pricing-card is-highlighted">
-            <div>
-              <h2>Pro</h2>
-              <strong>{formatPlanPrice(pricing, interval)}<span>{formatPlanPeriod(interval)}</span></strong>
-              <p>No monthly limits, plus automation and tax-ready exports.</p>
+          <article className="billing-side-card">
+            <div className="billing-card-icon" aria-hidden="true">
+              <CalendarDays size={22} />
             </div>
-
-            {!loadingData ? (
-              <div className="subscription-interval-toggle" role="group" aria-label="Billing interval">
-                <button className={interval === 'monthly' ? 'is-selected' : ''} type="button" onClick={() => chooseBillingInterval('monthly')}>
-                  Monthly
-                  <strong>{formatPlanPrice(pricing, 'monthly')}</strong>
-                </button>
-                <button className={interval === 'yearly' ? 'is-selected' : ''} type="button" onClick={() => chooseBillingInterval('yearly')}>
-                  Yearly
-                  <strong>{formatPlanPrice(pricing, 'yearly')}</strong>
-                </button>
-              </div>
-            ) : null}
-
-            {(canResume || canSwitchIntervalDirectly) && subscription?.billingInterval && interval !== subscription.billingInterval ? (
-              <p className="subscription-interval-note">
-                Switching to {interval === 'monthly' ? 'monthly' : 'yearly'} billing applies at your next renewal -- your current period isn't affected, and the new price is charged in full with no proration.
-              </p>
-            ) : null}
-
-            {canResume ? (
-              <button className="primary-button" type="button" disabled={working} onClick={() => void handleResume()}>
-                <CreditCard size={18} />
-                {working ? 'Working' : 'Keep Pro active'}
-              </button>
-            ) : canSwitchIntervalDirectly ? (
-              <button className="primary-button" type="button" disabled={working} onClick={() => void handleSwitchInterval()}>
-                <CreditCard size={18} />
-                {working ? 'Switching' : `Switch to ${interval === 'monthly' ? 'monthly' : 'yearly'}`}
-              </button>
-            ) : shouldManageExistingSubscription || needsBillingPortal ? (
-              <button className="primary-button" type="button" disabled={working || loadingData || !overview?.portalAvailable} onClick={() => void handleCheckout()}>
-                <CreditCard size={18} />
-                {working ? 'Opening billing' : 'Manage billing'}
-              </button>
-            ) : !isProActive ? (
-              <button className="primary-button" type="button" disabled={working || loadingData} onClick={() => void handleCheckout()}>
-                <CreditCard size={18} />
-                {working ? 'Opening checkout' : 'Upgrade to Pro'}
-              </button>
-            ) : null}
+            <span className="status-pill status-cleared">{billingIntervalLabel}</span>
+            <strong>{loadingData ? 'Loading billing period' : periodSummary.title}</strong>
+            <p>{loadingData ? 'Billing details will appear shortly.' : periodSummary.description}</p>
           </article>
         </section>
 
-        {isProActive ? (
-          <article className="billing-side-card subscription-payment-card">
-            <span className={`status-pill ${paymentMethod ? 'status-income' : 'status-draft'}`}>
-              {paymentMethod ? 'Connected' : 'Not connected'}
-            </span>
-            <strong>{formatPaymentMethod(paymentMethod)}</strong>
-            <p>{paymentMethod ? 'Default payment method for Stripe subscription billing.' : 'A default payment method will appear here after Stripe checkout.'}</p>
-            <button className="secondary-button" type="button" onClick={() => void handleOpenPortal()} disabled={working || loadingData || !overview?.portalAvailable}>
-              <ExternalLink size={16} />
-              Open Stripe portal
+        <section className="billing-action-grid">
+          <article className="billing-action-card">
+            <div className="billing-card-icon" aria-hidden="true">
+              <CreditCard size={20} />
+            </div>
+            <div>
+              <strong>{formatPaymentMethod(paymentMethod)}</strong>
+              <p>{paymentMethod ? 'Default payment method for subscription billing.' : isProActive ? 'Add a payment method before the trial ends.' : 'Upgrade to Pro when you are ready to add one.'}</p>
+            </div>
+            {overview?.portalAvailable ? (
+              <button className="secondary-button" type="button" onClick={() => void handleOpenPortal()} disabled={working || loadingData || !overview?.portalAvailable}>
+                <ExternalLink size={16} />
+                Manage payment
+              </button>
+            ) : null}
+          </article>
+
+          <article className="billing-action-card">
+            <div className="billing-card-icon" aria-hidden="true">
+              <ReceiptText size={20} />
+            </div>
+            <div>
+              <strong>{invoices.length ? `${invoices.length} recent invoice${invoices.length === 1 ? '' : 's'}` : 'Invoice history'}</strong>
+              <p>{invoices.length ? 'Recent Stripe receipts are available below.' : 'Subscription invoices appear after checkout.'}</p>
+            </div>
+            <button className="secondary-button" type="button" disabled={!invoices.length} onClick={() => document.getElementById('subscriptionInvoices')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
+              View invoices
             </button>
           </article>
+
+          <article className="billing-action-card">
+            <div className="billing-card-icon" aria-hidden="true">
+              <Building2 size={20} />
+            </div>
+            <div>
+              <strong>Business workspaces</strong>
+              <p>Review active workspaces and Pro add-on capacity.</p>
+            </div>
+            <button className="secondary-button" type="button" onClick={() => props.onNavigate('BusinessWorkspaces')}>
+              Manage workspaces
+            </button>
+          </article>
+        </section>
+
+        <section className="subscription-plan-panel">
+          <div className="table-panel-header">
+            <div>
+              <h2>{isProActive ? 'Billing interval' : 'Upgrade to Pro'}</h2>
+              <p>{isProActive ? 'Choose the interval to apply at renewal when direct switching is available.' : 'Choose an interval before starting secure checkout.'}</p>
+            </div>
+          </div>
+          <div className="subscription-plan-panel-body">
+            {!isProActive ? (
+              <div className="subscription-basic-note">
+                <strong>Basic is active</strong>
+                <p>{BASIC_LIMITS_NOTE}</p>
+              </div>
+            ) : null}
+
+            <div className="subscription-interval-toggle" role="group" aria-label="Billing interval">
+              <button className={interval === 'monthly' ? 'is-selected' : ''} type="button" onClick={() => chooseBillingInterval('monthly')}>
+                Monthly
+                <strong>{formatPlanPrice(pricing, 'monthly')}<span>{formatPlanPeriod('monthly')}</span></strong>
+              </button>
+              <button className={interval === 'yearly' ? 'is-selected' : ''} type="button" onClick={() => chooseBillingInterval('yearly')}>
+                Yearly
+                <strong>{formatPlanPrice(pricing, 'yearly')}<span>{formatPlanPeriod('yearly')}</span></strong>
+              </button>
+            </div>
+
+            {(canResume || canSwitchIntervalDirectly) && subscription?.billingInterval && interval !== subscription.billingInterval ? (
+              <p className="subscription-interval-note">
+                Switching to {interval === 'monthly' ? 'monthly' : 'yearly'} billing applies at your next renewal. The current period is not prorated.
+              </p>
+            ) : null}
+
+            <div className="filter-actions">
+              {!isProActive ? (
+                <button className="primary-button" type="button" disabled={working || loadingData} onClick={() => void handleCheckout()}>
+                  <CreditCard size={18} />
+                  {working ? 'Opening checkout' : 'Upgrade to Pro'}
+                </button>
+              ) : canResume ? (
+                <button className="primary-button" type="button" disabled={working || loadingData} onClick={() => void handleResume()}>
+                  <CreditCard size={18} />
+                  {working ? 'Working' : 'Keep Pro active'}
+                </button>
+              ) : canSwitchIntervalDirectly ? (
+                <button className="primary-button" type="button" disabled={working || loadingData} onClick={() => void handleSwitchInterval()}>
+                  <CreditCard size={18} />
+                  {working ? 'Switching' : `Switch to ${interval === 'monthly' ? 'monthly' : 'yearly'}`}
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </section>
+
+        {isProActive && !canResume ? (
+          <section className="subscription-danger-panel">
+            <div className="danger-icon" aria-hidden="true">
+              <AlertTriangle size={18} />
+            </div>
+            <div>
+              <strong>Cancel Pro</strong>
+              <p>Keep access through the paid period, then return this workspace to Basic.</p>
+            </div>
+            <button className="secondary-button danger-button" type="button" disabled={working || loadingData} onClick={() => setShowCancelModal(true)}>
+              Cancel subscription
+            </button>
+          </section>
         ) : null}
 
         {isProActive ? (
-          <section className="table-panel">
+          <section className="table-panel" id="subscriptionInvoices">
             <div className="table-panel-header">
               <div>
                 <h2>Invoice history</h2>
@@ -430,7 +484,7 @@ function Subscription(props: PageProps) {
             </div>
             <div className="transaction-detail-body">
               <p>
-                You'll keep full Pro access through the rest of your current billing period -- after that, this workspace switches to Basic automatically.
+                You will keep full Pro access through the rest of your current billing period. After that, this workspace switches to Basic automatically.
                 No refund is issued for the current period, and you can resubscribe any time.
               </p>
             </div>
@@ -443,6 +497,93 @@ function Subscription(props: PageProps) {
       ) : null}
     </AppShell>
   )
+}
+
+type PrimaryBillingActionOptions = {
+  canResume: boolean
+  canSwitchIntervalDirectly: boolean
+  isProActive: boolean
+  needsBillingPortal: boolean
+  shouldManageExistingSubscription: boolean
+  subscription?: BillingSubscription | null
+  interval: BillingInterval
+}
+
+function resolvePrimaryBillingAction(options: PrimaryBillingActionOptions) {
+  if (options.canResume) {
+    return { label: 'Keep Pro active', workingLabel: 'Working', requiresPortal: false }
+  }
+  if (options.canSwitchIntervalDirectly) {
+    return {
+      label: `Switch to ${options.interval === 'monthly' ? 'monthly' : 'yearly'}`,
+      workingLabel: 'Switching',
+      requiresPortal: false,
+    }
+  }
+  if (options.shouldManageExistingSubscription || options.needsBillingPortal) {
+    return { label: 'Manage billing', workingLabel: 'Opening billing', requiresPortal: true }
+  }
+  if (options.isProActive && !options.subscription?.stripeSubscriptionId) {
+    return { label: 'Add payment method', workingLabel: 'Opening checkout', requiresPortal: false }
+  }
+  if (!options.isProActive) {
+    return { label: 'Upgrade to Pro', workingLabel: 'Opening checkout', requiresPortal: false }
+  }
+  return null
+}
+
+function formatPlanStatus(subscription: BillingSubscription | null | undefined, isProActive: boolean) {
+  if (!isProActive) {
+    return BASIC_LIMITS_NOTE
+  }
+  if (subscription?.isTrialing) {
+    const trialEnd = formatSubscriptionDate(subscription.trialEndsAt || subscription.currentPeriodEnd)
+    return trialEnd ? `Pro trial is active until ${trialEnd}.` : 'Pro trial is active.'
+  }
+  if (subscription?.cancelAtPeriodEnd || subscription?.isCanceledWithRemainingAccess) {
+    const endDate = formatSubscriptionDate(subscription.currentPeriodEnd)
+    return endDate ? `Pro remains active until ${endDate}, then switches to Basic.` : 'Pro remains active until the current period ends.'
+  }
+  if (subscription?.isPaid) {
+    const renewalDate = formatSubscriptionDate(subscription.currentPeriodEnd)
+    return renewalDate ? `Pro renews on ${renewalDate}.` : 'Pro subscription is active.'
+  }
+  return 'Pro access is active for this workspace.'
+}
+
+function formatPeriodSummary(subscription: BillingSubscription | null | undefined, isProActive: boolean) {
+  if (!isProActive) {
+    return {
+      title: '$0 today',
+      description: 'Basic has no subscription billing period.',
+    }
+  }
+
+  if (subscription?.isTrialing) {
+    const trialEnd = formatSubscriptionDate(subscription.trialEndsAt || subscription.currentPeriodEnd)
+    return {
+      title: trialEnd ? `Trial ends ${trialEnd}` : 'Trial active',
+      description: 'Add a payment method any time from this page.',
+    }
+  }
+
+  if (subscription?.cancelAtPeriodEnd || subscription?.isCanceledWithRemainingAccess) {
+    const endDate = formatSubscriptionDate(subscription.currentPeriodEnd)
+    return {
+      title: endDate ? `Access ends ${endDate}` : 'Cancellation scheduled',
+      description: 'Resume Pro before the period ends to keep access active.',
+    }
+  }
+
+  const renewalDate = formatSubscriptionDate(subscription?.currentPeriodEnd)
+  return {
+    title: renewalDate ? `Renews ${renewalDate}` : 'Subscription active',
+    description: 'Plan changes are handled through Stripe or direct interval switching.',
+  }
+}
+
+function formatBillingInterval(value?: string | null) {
+  return value === 'yearly' ? 'Yearly' : 'Monthly'
 }
 
 function BillingInvoiceRow({ invoice, method }: { invoice: BillingInvoice; method: string }) {

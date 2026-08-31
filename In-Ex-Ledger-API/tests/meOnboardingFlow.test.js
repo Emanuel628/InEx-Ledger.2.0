@@ -343,7 +343,7 @@ test("PUT /api/me/onboarding creates a starter account even if the user complete
   }
 });
 
-test("PUT /api/me/onboarding sends a first-time trial user directly to trial setup", async () => {
+test("PUT /api/me/onboarding sends a first-time trial user directly into the app", async () => {
   const fixture = loadMeRouterFixture({
     subscriptionSnapshot: {
       effectiveStatus: "trialing",
@@ -365,7 +365,7 @@ test("PUT /api/me/onboarding sends a first-time trial user directly to trial set
       });
 
     assert.equal(response.status, 200);
-    assert.equal(response.body.redirect_to, "/trial-setup?next=%2Ftransactions");
+    assert.equal(response.body.redirect_to, "/transactions");
   } finally {
     fixture.cleanup();
   }
@@ -398,7 +398,8 @@ test("PUT /api/me/onboarding records an onboarding completed audit event", async
     assert.equal(fixture.state.auditCalls[0].action, "onboarding.completed");
     assert.equal(fixture.state.auditCalls[0].businessId, "business-1");
     assert.equal(fixture.state.auditCalls[0].metadata.startFocus, "transactions");
-    assert.equal(fixture.state.auditCalls[0].metadata.redirectedToTrialSetup, true);
+    assert.equal("redirectedToTrialSetup" in fixture.state.auditCalls[0].metadata, false);
+    assert.equal(fixture.state.auditCalls[0].metadata.redirectedToReactivationBilling, false);
   } finally {
     fixture.cleanup();
   }

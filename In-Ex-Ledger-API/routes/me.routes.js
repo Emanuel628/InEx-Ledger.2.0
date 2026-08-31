@@ -61,33 +61,12 @@ const VALID_ACCOUNTING_METHODS = new Set(["cash", "accrual"]);
 const VALID_MATERIAL_PARTICIPATION = new Set(["yes", "no"]);
 const BUSINESS_ACTIVITY_CODE_PATTERN = /^\d{6}$/;
 
-function buildTrialSetupRedirect(nextPath = "/transactions") {
-  const normalized = String(nextPath || "/transactions").trim();
-  if (!normalized.startsWith("/") || normalized.startsWith("//") || /[\r\n]/.test(normalized)) {
-    return "/trial-setup";
-  }
-  return `/trial-setup?next=${encodeURIComponent(normalized)}`;
-}
-
 function buildReactivationRedirect(nextPath = "/transactions") {
   const normalized = String(nextPath || "/transactions").trim();
   if (!normalized.startsWith("/") || normalized.startsWith("//") || /[\r\n]/.test(normalized)) {
     return "/subscription?reactivated=1";
   }
   return `/subscription?reactivated=1&next=${encodeURIComponent(normalized)}`;
-}
-
-function shouldRedirectToTrialSetup(subscription) {
-  if (!subscription || typeof subscription !== "object") {
-    return false;
-  }
-  if (subscription.effectiveStatus !== "trialing") {
-    return false;
-  }
-  if (subscription.stripeSubscriptionId || subscription.isTrialDowngradedToFree) {
-    return false;
-  }
-  return true;
 }
 
 function normalizeOptionalTrimmedString(value) {
@@ -474,8 +453,6 @@ router.put("/onboarding", asyncRoute(async (req, res) => {
     let redirectTo = `/${normalizedStartFocus}`;
     if (!trialEligible && !subscription?.isPaid && !subscription?.isTrialing) {
       redirectTo = buildReactivationRedirect(`/${normalizedStartFocus}`);
-    } else if (shouldRedirectToTrialSetup(subscription)) {
-      redirectTo = buildTrialSetupRedirect(`/${normalizedStartFocus}`);
     }
 
     await recordAuditEventForRequest(pool, req, {
@@ -488,7 +465,6 @@ router.put("/onboarding", asyncRoute(async (req, res) => {
         startFocus: normalizedStartFocus,
         starterAccountType: normalizedStarterAccountType,
         firstCompletion: !alreadyCompleted,
-        redirectedToTrialSetup: redirectTo.startsWith("/trial-setup"),
         redirectedToReactivationBilling: redirectTo.startsWith("/subscription?reactivated=1")
       }
     });
