@@ -672,7 +672,8 @@ function Transactions(props: PageProps) {
                 }}
                 onRun={(template) => {
                   void runRecurringTemplate(template.id)
-                    .then(async () => {
+                    .then(async ({ created }) => {
+                      if (!created) throw new Error('No recurring entry was posted. Check the schedule and active status.')
                       await refreshPageData()
                     })
                     .catch((error) => setDataError(error instanceof Error ? error.message : 'Unable to post recurring transaction.'))

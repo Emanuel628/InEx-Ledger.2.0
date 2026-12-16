@@ -56,7 +56,7 @@ async function getPayerSummaryForYear(pool, { businessId, year, region, fiscalYe
         COALESCE(NULLIF(TRIM(payer_name), ''), '(unspecified)') AS payer_name,
         tax_form_type,
         COUNT(*)::int AS transaction_count,
-        COALESCE(SUM(amount), 0)::numeric AS total_amount,
+        COALESCE(SUM(COALESCE(NULLIF(converted_amount, 0), amount)), 0)::numeric AS total_amount,
         MIN(date) AS first_date,
         MAX(date) AS last_date
        FROM transactions
@@ -143,7 +143,7 @@ async function getTaxLineSummaryForYear(pool, { businessId, year, region, fiscal
         COUNT(t.id)::int AS transaction_count,
         COALESCE(
           SUM(
-            t.amount * (
+            COALESCE(NULLIF(t.converted_amount, 0), t.amount) * (
               1 - (
                 CASE
                   WHEN c.kind = 'expense' THEN COALESCE(t.personal_use_pct, 0)
@@ -154,7 +154,7 @@ async function getTaxLineSummaryForYear(pool, { businessId, year, region, fiscal
           ),
           0
         )::numeric AS total_amount,
-        COUNT(DISTINCT t.id) FILTER (WHERE r.id IS NOT NULL)::int AS receipt_count
+        COUNT(DISTINCT t.id) FILTER (WHERE r.transaction_id IS NOT NULL)::int AS receipt_count
        FROM categories c
        LEFT JOIN transactions t ON t.category_id = c.id
                               AND t.business_id = c.business_id
@@ -162,7 +162,7 @@ async function getTaxLineSummaryForYear(pool, { businessId, year, region, fiscal
                               AND (t.is_void = false OR t.is_void IS NULL)
                               AND (t.is_adjustment = false OR t.is_adjustment IS NULL)
                               AND t.date BETWEEN $2::date AND $3::date
-       LEFT JOIN receipts r ON r.transaction_id = t.id
+       LEFT JOIN (SELECT DISTINCT transaction_id FROM receipts WHERE business_id = $1) r ON r.transaction_id = t.id
       WHERE c.business_id = $1
       GROUP BY c.id, c.name, c.kind, ${taxColumn}
       ORDER BY ${taxColumn} NULLS LAST, c.kind, c.name`,

@@ -90,6 +90,12 @@ function loadBillingRouter(options = {}) {
             if (/INSERT INTO stripe_webhook_events/i.test(sql)) {
               return { rowCount: state.reserveResult ? 1 : 0 };
             }
+            if (/SELECT lease_id FROM stripe_webhook_events/i.test(sql)) {
+              return { rows: [{ lease_id: options.busy ? "other" : null }] };
+            }
+            if (/UPDATE stripe_webhook_events/i.test(sql)) {
+              return { rowCount: 1 };
+            }
             if (/DELETE FROM stripe_webhook_events/i.test(sql)) {
               state.releaseCalls.push({ sql, params });
               return { rowCount: 1 };
@@ -388,6 +394,18 @@ test("webhook: subscription.updated with cancel_at_period_end syncs state (user 
 });
 
 // ── idempotency ───────────────────────────────────────────────────────────────
+
+test("webhook: in-flight deliveries are retried rather than acknowledged", async () => {
+  const fixture = loadBillingRouter({ reserveResult: false, busy: true });
+  try {
+    const { event } = buildWebhookEvent("customer.subscription.deleted", {});
+    const response = await sendWebhook(fixture.app, event);
+    assert.equal(response.status, 503);
+    assert.equal(fixture.state.freePlanCalls.length, 0);
+  } finally {
+    fixture.cleanup();
+  }
+});
 
 test("webhook: duplicate events are skipped (idempotency)", async () => {
   const fixture = loadBillingRouter({ reserveResult: false });

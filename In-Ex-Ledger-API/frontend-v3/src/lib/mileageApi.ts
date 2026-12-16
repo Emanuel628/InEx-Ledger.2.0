@@ -55,35 +55,45 @@ type LegacyCost = {
 
 type LegacySummary = {
   trip_count?: number | string
+  total_km?: number | string
   total_miles?: number | string
   vehicle_expense_total?: number | string
   maintenance_total?: number | string
 }
 
-export async function loadMileagePageData() {
+async function allRows<T>(path: string) {
+  const rows: T[] = []
+  for (;;) {
+    const page = await apiRequest<{ data: T[] }>(`${path}?limit=500&offset=${rows.length}`)
+    rows.push(...page.data)
+    if (page.data.length < 500) return rows
+  }
+}
+
+export async function loadMileagePageData(metric = false) {
   const [trips, costs, summary] = await Promise.all([
-    apiRequest<{ data: LegacyTrip[] }>('/api/mileage?limit=500&offset=0'),
-    apiRequest<{ data: LegacyCost[] }>('/api/mileage/costs?limit=500&offset=0'),
+    allRows<LegacyTrip>('/api/mileage'),
+    allRows<LegacyCost>('/api/mileage/costs'),
     apiRequest<LegacySummary>('/api/mileage/summary'),
   ])
 
   const entries = [
-    ...trips.data.map(mapTrip),
-    ...costs.data.map(mapCost),
+    ...trips.map(row => mapTrip(row, metric)),
+    ...costs.map(mapCost),
   ].sort((first, second) => second.dateIso.localeCompare(first.dateIso))
 
   return {
     entries,
     summary: {
       tripCount: Number(summary.trip_count || 0),
-      totalMiles: Number(summary.total_miles || 0),
+      totalMiles: Number((metric ? summary.total_km : summary.total_miles) || 0),
       vehicleExpenseTotal: Number(summary.vehicle_expense_total || 0),
       maintenanceTotal: Number(summary.maintenance_total || 0),
     },
   }
 }
 
-export async function saveMileageDraft(draft: MileageDraft, entry: MileageEntry | null) {
+export async function saveMileageDraft(draft: MileageDraft, entry: MileageEntry | null, metric = false) {
   if (!draft.date) {
     throw new Error('Date is required.')
   }
@@ -94,18 +104,18 @@ export async function saveMileageDraft(draft: MileageDraft, entry: MileageEntry 
   if (draft.kind === 'Trip') {
     const distance = Number(draft.distance)
     if (!Number.isFinite(distance) || distance <= 0) {
-      throw new Error('Miles must be greater than 0.')
+      throw new Error('Distance must be greater than 0.')
     }
     const body = JSON.stringify({
       trip_date: draft.date,
       purpose: draft.title.trim(),
       destination: draft.destination.trim(),
-      miles: distance,
+      [metric ? 'km' : 'miles']: distance,
     })
     const saved = entry
       ? await apiRequest<LegacyTrip>(`/api/mileage/${entry.id}`, { method: 'PUT', body })
       : await apiRequest<LegacyTrip>('/api/mileage', { method: 'POST', body })
-    return mapTrip(saved)
+    return mapTrip(saved, metric)
   }
 
   const amount = Number(draft.amount)
@@ -158,7 +168,7 @@ export function blankMileageDraft(kind: MileageKind): MileageDraft {
   }
 }
 
-function mapTrip(row: LegacyTrip): MileageEntry {
+function mapTrip(row: LegacyTrip, metric: boolean): MileageEntry {
   const dateIso = normalizeDate(row.trip_date || row.date)
   return {
     id: row.id,
@@ -167,7 +177,7 @@ function mapTrip(row: LegacyTrip): MileageEntry {
     date: formatShortDate(dateIso),
     title: row.purpose || 'Business trip',
     subtitle: row.destination || 'No destination',
-    distance: Number(row.miles || 0),
+    distance: Number((metric ? row.km : row.miles) || 0),
     tone: 'blue',
   }
 }

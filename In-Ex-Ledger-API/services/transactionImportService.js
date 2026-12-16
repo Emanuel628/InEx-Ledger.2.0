@@ -90,6 +90,7 @@ async function findDuplicateCandidates(pool, {
   description,
   merchantName,
   categoryGuess,
+  exact = false,
   dateWindowDays = 2
 }) {
   const normalized = normalizeDescription(description);
@@ -103,7 +104,7 @@ async function findDuplicateCandidates(pool, {
   const params = [businessId, accountId || null, lowerDate, upperDate, amount, type];
 
   const result = await pool.query(
-    `SELECT id, description, date, amount, type, merchant_name, category_guess
+    `SELECT id, description, description_encrypted, date, amount, type, merchant_name, category_guess
        FROM transactions
       WHERE business_id = $1
         AND deleted_at IS NULL
@@ -112,9 +113,17 @@ async function findDuplicateCandidates(pool, {
         AND date BETWEEN $3::date AND $4::date
         AND ROUND(amount::numeric, 2) = ROUND($5::numeric, 2)
         AND type = $6
-      LIMIT 25`,
+      ORDER BY id`,
     params
   );
+
+  if (exact) {
+    const { decrypt } = require("./encryptionService.js");
+    const key = value => String(value || "").trim().replace(/\s+/g, " ").toLowerCase();
+    return result.rows.filter(row =>
+      key(row.description_encrypted ? decrypt(row.description_encrypted) : row.description) === key(description)
+    );
+  }
 
   if (!normalized) {
     return result.rows.filter((row) => {

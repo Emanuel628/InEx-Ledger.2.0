@@ -136,40 +136,42 @@ const webhookLimiter = rateLimit({
 const _WEBHOOK_IDEMPOTENCY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const _WEBHOOK_IDEMPOTENCY_CLEANUP_PROBABILITY = 0.01;
 
-async function reserveWebhookEvent(eventId) {
-  if (!eventId) {
-    logWarn("Stripe webhook missing event id; skipping processing");
-    return false;
-  }
-
-  const insertResult = await pool.query(
-    `INSERT INTO stripe_webhook_events (event_id, processed_at)
-     VALUES ($1, NOW())
-     ON CONFLICT (event_id) DO NOTHING`,
-    [eventId],
+async function reserveWebhookEvent(eventId, leaseId) {
+  const claim = await pool.query(
+    `INSERT INTO stripe_webhook_events (event_id, processed_at, lease_id, lease_until)
+     VALUES ($1, NOW(), $2, NOW() + INTERVAL '5 minutes')
+     ON CONFLICT (event_id) DO UPDATE
+       SET lease_id = EXCLUDED.lease_id, lease_until = EXCLUDED.lease_until
+       WHERE stripe_webhook_events.lease_until <= NOW()`,
+    [eventId, leaseId],
   );
+  if (claim.rowCount) return "claimed";
+  const existing = await pool.query(
+    "SELECT lease_id FROM stripe_webhook_events WHERE event_id = $1", [eventId]
+  );
+  return existing.rows[0]?.lease_id === null ? "completed" : "busy";
+}
 
-  // Opportunistic TTL cleanup to keep this table bounded with minimal overhead.
+async function finishWebhookEvent(eventId, leaseId) {
+  const done = await pool.query(
+    `UPDATE stripe_webhook_events SET processed_at = NOW(), lease_id = NULL, lease_until = NULL
+       WHERE event_id = $1 AND lease_id = $2`,
+    [eventId, leaseId],
+  );
+  if (!done.rowCount) throw new Error("Webhook reservation expired");
   if (Math.random() < _WEBHOOK_IDEMPOTENCY_CLEANUP_PROBABILITY) {
     await pool.query(
       `DELETE FROM stripe_webhook_events
-        WHERE processed_at < NOW() - ($1::bigint * INTERVAL '1 millisecond')`,
+        WHERE lease_id IS NULL AND processed_at < NOW() - ($1::bigint * INTERVAL '1 millisecond')`,
       [_WEBHOOK_IDEMPOTENCY_TTL_MS],
-    );
+    ).catch(err => logWarn("Webhook history cleanup failed", err.message));
   }
-
-  return insertResult.rowCount > 0;
 }
 
-async function releaseWebhookEvent(eventId) {
-  if (!eventId) {
-    return;
-  }
-
+async function releaseWebhookEvent(eventId, leaseId) {
   await pool.query(
-    `DELETE FROM stripe_webhook_events
-      WHERE event_id = $1`,
-    [eventId],
+    "DELETE FROM stripe_webhook_events WHERE event_id = $1 AND lease_id = $2",
+    [eventId, leaseId],
   );
 }
 
@@ -2147,9 +2149,11 @@ router.post("/webhook", webhookLimiter, async (req, res) => {
   // Idempotency: reserve event ID before acknowledging. This ensures that if
   // the DB is temporarily unavailable, Stripe receives a non-2xx response and
   // retries the delivery instead of silently losing the event.
+  if (!event?.id) return res.status(400).json({ error: "Missing event id" });
+  const leaseId = crypto.randomUUID();
   let reserved;
   try {
-    reserved = await reserveWebhookEvent(event.id);
+    reserved = await reserveWebhookEvent(event.id, leaseId);
   } catch (err) {
     logError("Stripe webhook idempotency reservation failed:", {
       eventId: event.id,
@@ -2160,7 +2164,10 @@ router.post("/webhook", webhookLimiter, async (req, res) => {
       .json({ error: "Webhook processing temporarily unavailable" });
   }
 
-  if (!reserved) {
+  if (reserved === "busy") {
+    return res.status(503).json({ error: "Event still processing. Retry later." });
+  }
+  if (reserved === "completed") {
     logInfo("Stripe webhook duplicate skipped", {
       eventId: event.id,
       eventType: event.type,
@@ -2177,10 +2184,11 @@ router.post("/webhook", webhookLimiter, async (req, res) => {
       formatDateLabel,
       sendBillingEmail,
     });
+    await finishWebhookEvent(event.id, leaseId);
     return res.status(200).json({ received: true });
   } catch (err) {
     try {
-      await releaseWebhookEvent(event.id);
+      await releaseWebhookEvent(event.id, leaseId);
     } catch (releaseErr) {
       logError("Stripe webhook idempotency release failed:", {
         eventId: event.id,

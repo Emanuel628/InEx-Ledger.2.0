@@ -174,8 +174,10 @@ function buildTransactionListWhereClause(scopeBusinessIds, filters) {
   if (filters.search) {
     params.push(`%${filters.search}%`);
     const searchParam = `$${params.length}`;
+    params.push(filters.descriptionIds || []);
     clauses.push(`(
-      COALESCE(t.description, '') ILIKE ${searchParam}
+      t.id = ANY($${params.length}::uuid[])
+      OR COALESCE(t.description, '') ILIKE ${searchParam}
       OR COALESCE(t.note, '') ILIKE ${searchParam}
       OR COALESCE(t.review_notes, '') ILIKE ${searchParam}
       OR COALESCE(t.tax_treatment, '') ILIKE ${searchParam}
@@ -344,8 +346,8 @@ function buildTransactionSummaryQuery(finalWhereSql, finalFilterParams, now = ne
 
   return {
     sql: `SELECT COUNT(*)::int AS transaction_count,
-              COALESCE(SUM(CASE WHEN t.type = 'income' THEN ABS(t.amount) ELSE 0 END), 0)::numeric AS income_total,
-              COALESCE(SUM(CASE WHEN t.type = 'expense' THEN ABS(t.amount) ELSE 0 END), 0)::numeric AS expense_total,
+              COALESCE(SUM(CASE WHEN t.type = 'income' THEN ABS(COALESCE(NULLIF(t.converted_amount, 0), t.amount)) ELSE 0 END), 0)::numeric AS income_total,
+              COALESCE(SUM(CASE WHEN t.type = 'expense' THEN ABS(COALESCE(NULLIF(t.converted_amount, 0), t.amount)) ELSE 0 END), 0)::numeric AS expense_total,
               COUNT(*) FILTER (
                 WHERE t.date >= ${monthStartParam}
                   AND t.date < ${monthEndParam}
@@ -354,28 +356,28 @@ function buildTransactionSummaryQuery(finalWhereSql, finalFilterParams, now = ne
                 WHEN t.type = 'income'
                  AND t.date >= ${currentYearStartParam}
                  AND t.date < ${currentYearEndParam}
-                THEN ABS(t.amount)
+                THEN ABS(COALESCE(NULLIF(t.converted_amount, 0), t.amount))
                 ELSE 0
               END), 0)::numeric AS current_year_income,
               COALESCE(SUM(CASE
                 WHEN t.type = 'expense'
                  AND t.date >= ${currentYearStartParam}
                  AND t.date < ${currentYearEndParam}
-                THEN ABS(t.amount)
+                THEN ABS(COALESCE(NULLIF(t.converted_amount, 0), t.amount))
                 ELSE 0
               END), 0)::numeric AS current_year_expenses,
               COALESCE(SUM(CASE
                 WHEN t.type = 'income'
                  AND t.date >= ${previousYearStartParam}
                  AND t.date < ${previousYearEndParam}
-                THEN ABS(t.amount)
+                THEN ABS(COALESCE(NULLIF(t.converted_amount, 0), t.amount))
                 ELSE 0
               END), 0)::numeric AS previous_year_income,
               COALESCE(SUM(CASE
                 WHEN t.type = 'expense'
                  AND t.date >= ${previousYearStartParam}
                  AND t.date < ${previousYearEndParam}
-                THEN ABS(t.amount)
+                THEN ABS(COALESCE(NULLIF(t.converted_amount, 0), t.amount))
                 ELSE 0
               END), 0)::numeric AS previous_year_expenses
          FROM transactions t

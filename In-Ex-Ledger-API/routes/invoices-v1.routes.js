@@ -1,3 +1,4 @@
+const { calendarDate } = require("../utils/calendarDate.js");
 const express = require("express");
 const crypto = require("crypto");
 const path = require("path");
@@ -58,7 +59,7 @@ function serializeInvoice(row) {
     return row;
   }
 
-  const dueDate = String(row.due_date || "").slice(0, 10);
+  const dueDate = calendarDate(row.due_date);
   const isOverdue =
     String(row.status || "").toLowerCase() === "sent" &&
     dueDate &&
@@ -66,6 +67,8 @@ function serializeInvoice(row) {
 
   return {
     ...row,
+    issue_date: calendarDate(row.issue_date),
+    due_date: dueDate || null,
     status: isOverdue ? "overdue" : row.status
   };
 }
@@ -233,14 +236,15 @@ router.get("/", asyncRoute(async (req, res) => {
     params.push(status);
   }
 
+  params.push(Math.max(0, Number.parseInt(req.query.offset, 10) || 0));
   const result = await pool.query(
     `SELECT id, title, invoice_number, customer_name, customer_email, issue_date, due_date,
-              status, currency, subtotal, tax_rate, tax_amount, total_amount, notes,
+              status, paid_at, currency, subtotal, tax_rate, tax_amount, total_amount, notes,
               line_items, created_at, updated_at
        FROM invoices_v1
        ${where}
-       ORDER BY issue_date DESC, created_at DESC
-       LIMIT 200`,
+       ORDER BY issue_date DESC, created_at DESC, id DESC
+       LIMIT 200 OFFSET $${params.length}`,
     params
   );
 
@@ -342,13 +346,14 @@ router.put("/:id", asyncRoute(async (req, res) => {
        SET title=$1, customer_name=$2, customer_email=$3, issue_date=$4, due_date=$5, status=$6,
            currency=$7, line_items=$8, subtotal=$9, tax_rate=$10, tax_amount=$11,
            total_amount=$12, notes=$13, updated_at=now()
-       WHERE id=$14 AND business_id=$15 AND deleted_at IS NULL
+       WHERE id=$14 AND business_id=$15 AND deleted_at IS NULL AND status NOT IN ('paid', 'void')
        RETURNING *`,
     [title, customer_name, customer_email, issue_date, due_date, status, currency,
      JSON.stringify(line_items), subtotal, tax_rate, tax_amount, total_amount, notes,
      req.params.id, businessId]
   );
 
+  if (!result.rowCount) throw new ApiError(409, "Invoice changed. Refresh before editing.");
   res.json(serializeInvoice(result.rows[0]));
 }));
 
@@ -449,7 +454,7 @@ router.post("/:id/send", invoiceAttachmentsUpload.array("attachments", MAX_INVOI
   // Bump invoice status to "sent" when it was still a draft.
   if (invoice.status === "draft") {
     await pool.query(
-      "UPDATE invoices_v1 SET status = 'sent', updated_at = now() WHERE id = $1 AND business_id = $2",
+      "UPDATE invoices_v1 SET status = 'sent', updated_at = now() WHERE id = $1 AND business_id = $2 AND status = 'draft' AND deleted_at IS NULL",
       [invoice.id, businessId]
     );
   }

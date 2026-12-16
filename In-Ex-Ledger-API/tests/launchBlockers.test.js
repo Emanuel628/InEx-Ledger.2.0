@@ -123,7 +123,7 @@ function loadTransactionsRouter(options = {}) {
                 ]
               };
             }
-            if (/SELECT id, date, type, category_id, import_source/i.test(sql)) {
+            if (/SELECT id, date, type, amount, exchange_rate, converted_amount, category_id, import_source/i.test(sql)) {
               return {
                 rowCount: 1,
                 rows: [{

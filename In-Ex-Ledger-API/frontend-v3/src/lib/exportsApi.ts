@@ -134,7 +134,7 @@ export async function downloadRedactedExport(exportId: string) {
 
 export async function downloadCsvExport(exportId: string, filename: string) {
   const blob = await apiBlobRequest(`/api/exports/history/${encodeURIComponent(exportId)}/csv`)
-  downloadBlob(blob, filename)
+  downloadBlob(blob, `regenerated-${new Date().toISOString().slice(0, 10)}-${filename}`)
 }
 
 export async function deleteExportHistoryItem(exportId: string) {

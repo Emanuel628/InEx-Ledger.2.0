@@ -556,6 +556,8 @@ authedRouter.post("/connections/:id/sync", asyncRoute(async (req, res) => {
       const upd = await pool.query(
           `UPDATE transactions
             SET amount        = $1,
+                date          = COALESCE($15, date),
+                converted_amount = CASE WHEN exchange_rate IS NULL THEN $1 ELSE ROUND($1 * exchange_rate, 2) END,
                 pending       = $2,
                 cleared       = $3,
                 posted_date   = $4,
@@ -583,7 +585,8 @@ authedRouter.post("/connections/:id/sync", asyncRoute(async (req, res) => {
           mappingMeta.mappingConfidence,
           mappingMeta.mappingRuleId,
           businessId,
-          raw.transaction_id
+          raw.transaction_id,
+          canonical.date
         ]
       );
       modifiedApplied += upd.rowCount;

@@ -392,7 +392,7 @@ router.get("/upcoming", asyncRoute(async (req, res) => {
   const cutoff = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
   const templatesResult = await pool.query(
-    `SELECT id, description, cadence, next_run_date, end_date, account_id,
+    `SELECT id, description, cadence, start_date, next_run_date, end_date, account_id,
             category_id, type, amount, active
       FROM recurring_transactions
       WHERE business_id = $1 AND active = true AND deleted_at IS NULL

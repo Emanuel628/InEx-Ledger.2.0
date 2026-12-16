@@ -135,7 +135,7 @@ router.get("/", asyncRoute(async (req, res) => {
               odometer_start, odometer_end, created_at
        FROM mileage
        WHERE business_id = $1
-       ORDER BY ${dateOrderBy} DESC, created_at DESC
+       ORDER BY ${dateOrderBy} DESC, created_at DESC, id DESC
        LIMIT $2 OFFSET $3`,
     [businessId, limit, offset]
   );
@@ -215,7 +215,7 @@ router.get("/costs", asyncRoute(async (req, res) => {
     `SELECT id, business_id, entry_type, entry_date, title, vendor, amount, notes, created_at
          FROM vehicle_costs
          ${whereSql}
-        ORDER BY entry_date DESC, created_at DESC
+        ORDER BY entry_date DESC, created_at DESC, id DESC
         LIMIT $${values.length - 1} OFFSET $${values.length}`,
     values
   );

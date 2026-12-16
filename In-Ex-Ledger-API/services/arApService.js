@@ -15,7 +15,7 @@ function agingSummaryQuery(tableName) {
     throw new Error(`Unsupported AR/AP aging table: ${tableName}`);
   }
   return `SELECT${agingBucketProjection}
-     FROM ${tableName} WHERE business_id = $1 AND status IN ('open','sent','partial')`;
+     FROM ${tableName} WHERE business_id = $1 AND deleted_at IS NULL AND status IN ('open','sent','partial')`;
 }
 
 // Returns AR/AP summary for a business, including aging buckets

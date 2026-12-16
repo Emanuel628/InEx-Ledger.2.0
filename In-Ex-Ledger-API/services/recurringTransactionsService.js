@@ -1,3 +1,4 @@
+const { calendarDate } = require("../utils/calendarDate.js");
 const crypto = require("crypto");
 const { pool } = require("../db.js");
 const { loadAccountingLockState, isDateLocked } = require("./accountingLockService.js");
@@ -17,7 +18,7 @@ class RecurringTemplateValidationError extends Error {
 }
 
 function parseIsoDate(value) {
-  const text = String(value || "").slice(0, 10);
+  const text = calendarDate(value);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) {
     return null;
   }
@@ -47,29 +48,29 @@ function addDays(date, days) {
   return copy;
 }
 
-function addMonths(date, months) {
+function addMonths(date, months, anchor) {
   const year = date.getUTCFullYear();
   const month = date.getUTCMonth();
-  const day = date.getUTCDate();
+  const day = anchor?.getUTCDate() || date.getUTCDate();
   const candidate = new Date(Date.UTC(year, month + months, 1));
   const lastDayOfMonth = new Date(Date.UTC(candidate.getUTCFullYear(), candidate.getUTCMonth() + 1, 0)).getUTCDate();
   candidate.setUTCDate(Math.min(day, lastDayOfMonth));
   return candidate;
 }
 
-function computeNextOccurrence(currentDate, cadence) {
+function computeNextOccurrence(currentDate, cadence, anchor = null) {
   switch (cadence) {
     case "weekly":
       return addDays(currentDate, 7);
     case "biweekly":
       return addDays(currentDate, 14);
     case "monthly":
-      return addMonths(currentDate, 1);
+      return addMonths(currentDate, 1, anchor);
     case "quarterly":
-      return addMonths(currentDate, 3);
+      return addMonths(currentDate, 3, anchor);
     case "yearly":
     case "annually":
-      return addMonths(currentDate, 12);
+      return addMonths(currentDate, 12, anchor);
     default:
       throw new Error(`Unsupported cadence: ${cadence}`);
   }
@@ -159,10 +160,10 @@ function mapRecurringRow(row) {
     description: row.description || "",
     note: row.note || "",
     cadence: row.cadence,
-    start_date: row.start_date ? String(row.start_date).slice(0, 10) : "",
-    next_run_date: row.next_run_date ? String(row.next_run_date).slice(0, 10) : "",
-    end_date: row.end_date ? String(row.end_date).slice(0, 10) : "",
-    last_run_date: row.last_run_date ? String(row.last_run_date).slice(0, 10) : "",
+    start_date: calendarDate(row.start_date),
+    next_run_date: calendarDate(row.next_run_date),
+    end_date: calendarDate(row.end_date),
+    last_run_date: calendarDate(row.last_run_date),
     cleared_default: row.cleared_default === true,
     active: row.active === true,
     created_at: row.created_at || "",
@@ -227,12 +228,15 @@ async function materializeTemplateRuns(businessId, templateId, options = {}) {
     const allowance = await assertCanCreateTransactions(client, businessId, 0);
     let remainingBasicSlots = Number.isFinite(allowance.remaining) ? allowance.remaining : Number.POSITIVE_INFINITY;
 
-    const lockState = await loadAccountingLockState(pool, businessId);
+    const lockState = await loadAccountingLockState(client, businessId);
 
     let nextOccurrence = parseIsoDate(template.next_run_date);
     const endDate = template.end_date ? parseIsoDate(template.end_date) : null;
     const today = utcToday();
     let lastRunDate = template.last_run_date ? parseIsoDate(template.last_run_date) : null;
+    if (!nextOccurrence || (template.end_date && !endDate)) {
+      throw new RecurringTemplateValidationError("Invalid stored schedule date.");
+    }
     let createdAny = false;
     let catchupCount = 0;
 
@@ -246,7 +250,7 @@ async function materializeTemplateRuns(businessId, templateId, options = {}) {
 
       // Skip occurrences that fall inside a locked accounting period.
       if (isDateLocked(occurrenceDate, lockState?.lockedThroughDate)) {
-        nextOccurrence = computeNextOccurrence(nextOccurrence, template.cadence);
+        nextOccurrence = computeNextOccurrence(nextOccurrence, template.cadence, parseIsoDate(template.start_date));
         continue;
       }
 
@@ -300,7 +304,7 @@ async function materializeTemplateRuns(businessId, templateId, options = {}) {
 
       lastRunDate = nextOccurrence;
       catchupCount++;
-      nextOccurrence = computeNextOccurrence(nextOccurrence, template.cadence);
+      nextOccurrence = computeNextOccurrence(nextOccurrence, template.cadence, parseIsoDate(template.start_date));
     }
 
     const nextRunDateText = nextOccurrence ? formatIsoDate(nextOccurrence) : null;
@@ -374,7 +378,7 @@ async function materializeNextTemplateRun(businessId, templateId) {
     const occurrenceDateText = formatIsoDate(occurrenceDate);
 
     // Reject manual runs that would post into a locked accounting period.
-    const lockState = await loadAccountingLockState(pool, businessId);
+    const lockState = await loadAccountingLockState(client, businessId);
     if (isDateLocked(occurrenceDateText, lockState?.lockedThroughDate)) {
       await client.query("ROLLBACK");
       return { found: true, created: false, locked: true };
@@ -423,7 +427,7 @@ async function materializeNextTemplateRun(businessId, templateId) {
       [transactionInsert.rows[0].id, runInsert.rows[0].id]
     );
 
-    const nextRunDate = computeNextOccurrence(occurrenceDate, template.cadence);
+    const nextRunDate = computeNextOccurrence(occurrenceDate, template.cadence, parseIsoDate(template.start_date));
     const nextRunDateText = formatIsoDate(nextRunDate);
     const shouldRemainActive = !endDate || nextRunDate <= endDate;
 
@@ -456,12 +460,12 @@ function computeNextRunDateForUpdate(normalized, previousTemplate) {
   if (previousTemplate?.last_run_date) {
     const lastRun = parseIsoDate(previousTemplate.last_run_date);
     if (lastRun) {
-      candidate = computeNextOccurrence(lastRun, normalized.cadence);
+      candidate = computeNextOccurrence(lastRun, normalized.cadence, startDate);
     }
   }
 
   while (candidate && candidate < today && (!endDate || candidate <= endDate)) {
-    candidate = computeNextOccurrence(candidate, normalized.cadence);
+    candidate = computeNextOccurrence(candidate, normalized.cadence, startDate);
   }
 
   if (candidate && endDate && candidate > endDate) {
@@ -496,7 +500,7 @@ function projectUpcomingOccurrences(template, count = 5) {
     if (!cursor) break;
     if (endDate && cursor > endDate) break;
     out.push(formatIsoDate(cursor));
-    cursor = computeNextOccurrence(cursor, template.cadence);
+    cursor = computeNextOccurrence(cursor, template.cadence, parseIsoDate(template.start_date));
   }
   return out;
 }

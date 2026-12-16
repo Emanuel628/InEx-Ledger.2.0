@@ -32,7 +32,6 @@ const { evaluateUsageLimitEmails } = require("../services/usageLimitEmailService
 const {
   createImportBatch,
   finalizeImportBatch,
-  findDuplicateCandidates,
   listImportBatches,
   getImportBatch,
   revertImportBatch
@@ -325,7 +324,7 @@ function validateTransactionPayload(payload, fallbackCurrency = "USD") {
     return { valid: false, message: "amount is required" };
   }
 
-  const normalizedAmount = Number.parseFloat(amount);
+  const normalizedAmount = Number(amount);
   if (!Number.isFinite(normalizedAmount)) {
     return { valid: false, message: "amount must be a number" };
   }
@@ -513,6 +512,20 @@ router.get("/", asyncRoute(async (req, res) => {
     throw new ApiError(400, filters.error);
   }
 
+  // Resolve protected description matches within the user's business scope.
+  // Only ids reach SQL so counts and pages use the same predicate.
+  if (filters.search) {
+    const protectedRows = await pool.query(
+      `SELECT id, description_encrypted FROM transactions
+        WHERE business_id = ANY($1::uuid[]) AND deleted_at IS NULL
+          AND description_encrypted IS NOT NULL AND NOT COALESCE(is_void, false)`,
+      [scope.businessIds]
+    );
+    const needle = filters.search.toLowerCase();
+    filters.descriptionIds = protectedRows.rows.filter(row =>
+      String(tryDecrypt(row.description_encrypted) || "").toLowerCase().includes(needle)
+    ).map(row => row.id);
+  }
   const { whereSql, params: filterParams } = buildTransactionListWhereClause(scope.businessIds, filters);
   const reviewSourceQuery = buildTransactionReviewSourceQuery(whereSql, filterParams);
   const reviewSourceResult = await pool.query(reviewSourceQuery.sql, reviewSourceQuery.params);
@@ -795,7 +808,7 @@ router.put("/:id", asyncRoute(async (req, res) => {
 
     // Verify the original transaction exists and belongs to this business
     const originalResult = await pool.query(
-      `SELECT id, date, type, category_id, import_source, merchant_name, category_guess,
+      `SELECT id, date, type, amount, exchange_rate, converted_amount, category_id, import_source, merchant_name, category_guess,
               COALESCE(description, description_encrypted) AS description
          FROM transactions
         WHERE id = $1 AND business_id = $2 AND is_adjustment = false AND deleted_at IS NULL`,
@@ -803,6 +816,12 @@ router.put("/:id", asyncRoute(async (req, res) => {
     );
     if (originalResult.rowCount === 0) {
       throw new ApiError(404, "Transaction not found.");
+    }
+    const previous = originalResult.rows[0];
+    if (Number(previous.amount) !== amount &&
+        (previous.exchange_rate != null || (Number(previous.converted_amount) > 0 && Number(previous.converted_amount) !== Number(previous.amount))) &&
+        validation.normalized.converted_amount == null) {
+      throw new ApiError(409, "Provide an updated currency conversion before changing this amount.");
     }
     await assertUnlockedBusinessDates(businessId, originalResult.rows[0].date, date);
 
@@ -834,22 +853,22 @@ router.put("/:id", asyncRoute(async (req, res) => {
                 description_encrypted   = $7,
                 date                    = $8,
                 note                    = $9,
-                currency                = $10,
-                source_amount           = $11,
-                exchange_rate           = $12,
-                exchange_date           = $13,
-                converted_amount        = $14,
-                tax_treatment           = $15,
-                indirect_tax_amount     = $16,
-                indirect_tax_recoverable= $17,
-                personal_use_pct        = $18,
-                review_status           = $19,
-                review_notes            = $20,
-                payer_name              = $21,
-                tax_form_type           = $22,
-                category_mapping_reason = $23,
-                category_mapping_confidence = $24,
-                category_mapping_rule_id = $25,
+                currency = CASE WHEN 'currency' = ANY($29::text[]) THEN $10 ELSE currency END,
+                source_amount = CASE WHEN 'source_amount' = ANY($29::text[]) THEN $11 ELSE source_amount END,
+                exchange_rate = CASE WHEN 'exchange_rate' = ANY($29::text[]) THEN $12 ELSE exchange_rate END,
+                exchange_date = CASE WHEN 'exchange_date' = ANY($29::text[]) THEN $13 ELSE exchange_date END,
+                converted_amount = CASE WHEN 'converted_amount' = ANY($29::text[]) OR amount IS DISTINCT FROM $3 OR 'source_amount' = ANY($29::text[]) OR 'exchange_rate' = ANY($29::text[]) THEN $14 ELSE converted_amount END,
+                tax_treatment = CASE WHEN 'tax_treatment' = ANY($29::text[]) OR type IS DISTINCT FROM $4 THEN $15 ELSE tax_treatment END,
+                indirect_tax_amount = CASE WHEN 'indirect_tax_amount' = ANY($29::text[]) THEN $16 ELSE indirect_tax_amount END,
+                indirect_tax_recoverable = CASE WHEN 'indirect_tax_recoverable' = ANY($29::text[]) THEN $17 ELSE indirect_tax_recoverable END,
+                personal_use_pct = CASE WHEN 'personal_use_pct' = ANY($29::text[]) THEN $18 ELSE personal_use_pct END,
+                review_status = CASE WHEN 'review_status' = ANY($29::text[]) THEN $19 ELSE review_status END,
+                review_notes = CASE WHEN 'review_notes' = ANY($29::text[]) THEN $20 ELSE review_notes END,
+                payer_name = CASE WHEN 'payer_name' = ANY($29::text[]) OR type IS DISTINCT FROM $4 THEN $21 ELSE payer_name END,
+                tax_form_type = CASE WHEN 'tax_form_type' = ANY($29::text[]) OR type IS DISTINCT FROM $4 THEN $22 ELSE tax_form_type END,
+                category_mapping_reason = CASE WHEN category_id IS DISTINCT FROM $2 OR type IS DISTINCT FROM $4 THEN $23 ELSE category_mapping_reason END,
+                category_mapping_confidence = CASE WHEN category_id IS DISTINCT FROM $2 OR type IS DISTINCT FROM $4 THEN $24 ELSE category_mapping_confidence END,
+                category_mapping_rule_id = CASE WHEN category_id IS DISTINCT FROM $2 OR type IS DISTINCT FROM $4 THEN $25 ELSE category_mapping_rule_id END,
                 adjusted_by_id          = $26,
                 adjusted_at             = NOW()
           WHERE id = $27
@@ -890,7 +909,8 @@ router.put("/:id", asyncRoute(async (req, res) => {
         null,
         req.user.id,
         req.params.id,
-        businessId
+        businessId,
+        Object.keys(req.body)
       ]
     );
 
@@ -903,7 +923,7 @@ router.put("/:id", asyncRoute(async (req, res) => {
       && ["csv", "plaid"].includes(String(originalTxn.import_source || "").toLowerCase())
       && mappedCategoryId
       && mappedCategoryId !== originalTxn.category_id
-      && ["ready", "matched", "locked"].includes(String(validation.normalized.review_status || "ready"))
+      && ["ready", "matched", "locked"].includes(String(result.rows[0].review_status || ""))
     ) {
       const ruleTxn = {
         type,
@@ -1588,6 +1608,7 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
     // is never silently truncated — the user is asked to narrow the date range
     // or upgrade. Splitting one CSV into several files cannot bypass the cap
     // because the limit is a monthly usage cap, not a per-upload cap.
+    const duplicateRows = new Set();
     const csvValidRowCount = await countImportableCsvRows(rowsToProcess, cols, {
       client,
       businessId,
@@ -1595,6 +1616,7 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
       filterStartDate,
       filterEndDate,
       skipDuplicates,
+      duplicateRows,
       lockState
     });
     await assertCanImportCsvRows(client, businessId, csvValidRowCount, { subscription });
@@ -1661,22 +1683,9 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
         continue;
       }
 
-      if (skipDuplicates) {
-        const candidates = await findDuplicateCandidates(client, {
-          businessId,
-          accountId,
-          date,
-          amount,
-          type,
-          description,
-          merchantName,
-          categoryGuess,
-          dateWindowDays: 2
-        });
-        if (candidates.length > 0) {
-          results.duplicates++;
-          continue;
-        }
+      if (duplicateRows.has(i)) {
+        results.duplicates++;
+        continue;
       }
 
       const detectedCategory = categorizeImportedTransaction({
@@ -1714,6 +1723,7 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
       const taxTreatment = type === "income" ? "income" : "operating";
       const reviewStatus = resolveCsvImportReviewStatus(detectedCategory);
 
+      await client.query("SAVEPOINT csv_row");
       try {
         await client.query(
           `INSERT INTO transactions
@@ -1743,8 +1753,12 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
             mappingMeta.mappingRuleId
           ]
         );
+        await client.query("RELEASE SAVEPOINT csv_row");
         results.imported++;
       } catch (insertErr) {
+        await client.query("ROLLBACK TO SAVEPOINT csv_row");
+        await client.query("RELEASE SAVEPOINT csv_row");
+        if (!/^(22|23)/.test(insertErr.code || "")) throw insertErr;
         const reason = `Row ${i + 2}: ${insertErr.message}`;
         results.errors.push({ row: i + 2, reason });
         results.skipped_rows.push({

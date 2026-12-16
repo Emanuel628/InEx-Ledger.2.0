@@ -326,7 +326,12 @@ async function fetchExportSourceRows(businessId, startDate, endDate, options = {
       }
     }
     const { description_encrypted, ...rest } = row;
-    return { ...rest, description: resolvedDescription };
+    return {
+      ...rest,
+      source_amount: row.source_amount ?? (Number(row.converted_amount) ? row.amount : null),
+      amount: Number(row.converted_amount) || row.amount,
+      description: resolvedDescription
+    };
   });
 
   // Build compliance maps keyed by transaction_id for O(1) lookup in the PDF engine
@@ -1532,7 +1537,7 @@ router.post("/secure-export", secureExportLimiter, asyncRoute(async (req, res) =
       dateRange.startDate,
       dateRange.endDate,
       {
-        includeExtendedTransactionFields: false,
+        includeExtendedTransactionFields: true,
         includeReviewerJoins: false,
         includeBusinessId: false,
         tolerateMissingVehicleCosts: true,

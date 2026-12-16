@@ -83,6 +83,13 @@ const DATE_PATTERNS = [
 ];
 
 function normalizeDate(raw) {
+  const text = parseDateParts(raw);
+  if (!text) return null;
+  const date = new Date(text + "T00:00:00Z");
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === text ? text : null;
+}
+
+function parseDateParts(raw) {
   const s = String(raw || "").trim();
   if (!s) return null;
 
@@ -104,8 +111,6 @@ function normalizeDate(raw) {
     return `${yr}-${ms[1].padStart(2, "0")}-${ms[2].padStart(2, "0")}`;
   }
 
-  const parsed = Date.parse(s);
-  if (!Number.isNaN(parsed)) return new Date(parsed).toISOString().slice(0, 10);
   return null;
 }
 
@@ -173,26 +178,39 @@ function collectCsvTextFields(row, fields) {
   return values;
 }
 
+// Accept North American grouping only. Never parse a numeric prefix.
+function parseBankAmount(value) {
+  let text = String(value ?? "").trim();
+  const debit = /(?:-|DR)$/i.test(text) || /^\(.*\)$/.test(text);
+  const credit = /CR$/i.test(text);
+  if (debit || credit) {
+    text = text.replace(/^\((.*)\)$/, "$1").replace(/(?:-|DR|CR)$/i, "").trim();
+    if (/[+-]/.test(text)) return NaN;
+  }
+  if (!/^(?:[+-]?\$?|\$[+-])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?$/.test(text)) return NaN;
+  const number = Number(text.replace(/[$,]/g, ""));
+  return debit ? -number : number;
+}
+
 function extractRowData(row, cols) {
   let amount = null;
   let type = null;
 
   if (cols.amountCol && row[cols.amountCol] !== undefined && row[cols.amountCol] !== "") {
-    const raw = String(row[cols.amountCol]).replace(/[$, ]/g, "");
-    const n = Number.parseFloat(raw);
+    const n = parseBankAmount(row[cols.amountCol]);
     if (Number.isFinite(n)) {
       amount = Math.abs(n);
       type = n < 0 ? "expense" : "income";
     }
   } else {
-    const withdrawal = String(row[cols.withdrawalCol] || "").replace(/[$, ]/g, "");
-    const deposit = String(row[cols.depositCol] || "").replace(/[$, ]/g, "");
-    const wAmt = Number.parseFloat(withdrawal);
-    const dAmt = Number.parseFloat(deposit);
-    if (Number.isFinite(dAmt) && dAmt > 0) {
+    const withdrawal = String(row[cols.withdrawalCol] ?? "").trim();
+    const deposit = String(row[cols.depositCol] ?? "").trim();
+    const wAmt = withdrawal ? parseBankAmount(withdrawal) : 0;
+    const dAmt = deposit ? parseBankAmount(deposit) : 0;
+    if (wAmt === 0 && dAmt > 0) {
       amount = dAmt;
       type = "income";
-    } else if (Number.isFinite(wAmt) && wAmt > 0) {
+    } else if (dAmt === 0 && wAmt > 0) {
       amount = wAmt;
       type = "expense";
     }
@@ -240,46 +258,16 @@ const IMPORT_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 function parseImportDateRange(body = {}) {
   const start = String(body.start_date || "").trim();
   const end = String(body.end_date || "").trim();
-  if (start && !IMPORT_ISO_DATE_RE.test(start)) {
+  if (start && (!IMPORT_ISO_DATE_RE.test(start) || !normalizeDate(start))) {
     return { error: "start_date must be YYYY-MM-DD." };
   }
-  if (end && !IMPORT_ISO_DATE_RE.test(end)) {
+  if (end && (!IMPORT_ISO_DATE_RE.test(end) || !normalizeDate(end))) {
     return { error: "end_date must be YYYY-MM-DD." };
   }
   if (start && end && start > end) {
     return { error: "start_date must be on or before end_date." };
   }
   return { startDate: start || null, endDate: end || null };
-}
-
-function isPlannedCsvDuplicate(plannedRows, candidate, dateWindowDays = 2) {
-  if (!candidate || !Array.isArray(plannedRows) || !plannedRows.length) {
-    return false;
-  }
-
-  const candidateTime = Date.parse(candidate.date);
-  if (Number.isNaN(candidateTime)) {
-    return false;
-  }
-
-  return plannedRows.some((row) => {
-    if (
-      row.accountId !== candidate.accountId ||
-      row.amount !== candidate.amount ||
-      row.type !== candidate.type ||
-      row.description !== candidate.description
-    ) {
-      return false;
-    }
-
-    const rowTime = Date.parse(row.date);
-    if (Number.isNaN(rowTime)) {
-      return false;
-    }
-
-    const diffDays = Math.abs(candidateTime - rowTime) / 86400000;
-    return diffDays <= dateWindowDays;
-  });
 }
 
 function resolveCsvImportReviewStatus(detectedCategory) {
@@ -324,10 +312,10 @@ async function countImportableCsvRows(rows, cols, options = {}) {
     assertDateUnlockedFn = assertDateUnlocked
   } = options;
 
-  const plannedRows = [];
+  const consumed = new Set();
   let importableRows = 0;
 
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
     const preview = extractRowData(row, cols);
     if (!preview.date || !preview.amount || !preview.type || preview.amount <= 0 || !preview.description) {
       continue;
@@ -348,10 +336,6 @@ async function countImportableCsvRows(rows, cols, options = {}) {
     }
 
     if (skipDuplicates) {
-      if (isPlannedCsvDuplicate(plannedRows, { ...preview, accountId })) {
-        continue;
-      }
-
       const candidates = await findDuplicateCandidatesFn(client, {
         businessId,
         accountId,
@@ -361,23 +345,19 @@ async function countImportableCsvRows(rows, cols, options = {}) {
         description: preview.description,
         merchantName: preview.merchantName,
         categoryGuess: preview.categoryGuess,
-        dateWindowDays: 2
+        dateWindowDays: 0,
+        exact: true
       });
 
-      if (Array.isArray(candidates) && candidates.length > 0) {
+      // A stored payment can match only one line of a statement. Preserve
+      // repeated purchases and replay the identical decisions at write time.
+      const match = candidates?.find(candidate => !consumed.has(candidate.id));
+      if (match) {
+        consumed.add(match.id);
+        options.duplicateRows?.add(index);
         continue;
       }
     }
-
-    plannedRows.push({
-      accountId,
-      date: preview.date,
-      amount: preview.amount,
-      type: preview.type,
-      description: preview.description,
-      merchantName: preview.merchantName,
-      categoryGuess: preview.categoryGuess
-    });
     importableRows += 1;
   }
 
@@ -392,7 +372,6 @@ module.exports = {
   collectCsvTextFields,
   extractRowData,
   parseImportDateRange,
-  isPlannedCsvDuplicate,
   resolveCsvImportReviewStatus,
   countImportableCsvRows
 };

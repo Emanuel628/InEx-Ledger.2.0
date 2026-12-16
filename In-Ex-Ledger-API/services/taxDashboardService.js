@@ -53,7 +53,7 @@ async function getYearTotals(pool, businessId, year, fiscalYearStart = "01-01") 
   const { start, end } = yearBounds(year, fiscalYearStart);
   const totalsRes = await pool.query(
     `SELECT type,
-            COALESCE(SUM(amount), 0)::numeric AS total,
+            COALESCE(SUM(COALESCE(NULLIF(converted_amount, 0), amount)), 0)::numeric AS total,
             COUNT(*)::int AS tx_count
        FROM transactions
       WHERE business_id = $1
@@ -226,7 +226,7 @@ async function getGstHstQuarterlyRevenue(pool, businessId, year) {
   const end = `${year}-12-31`;
   const result = await pool.query(
     `SELECT DATE_TRUNC('quarter', date)::date AS quarter_start,
-            COALESCE(SUM(amount), 0)::numeric AS total_amount
+            COALESCE(SUM(COALESCE(NULLIF(converted_amount, 0), amount)), 0)::numeric AS total_amount
        FROM transactions
       WHERE business_id = $1
         AND type = 'income'

@@ -10,6 +10,7 @@ export type InvoiceRecord = {
   client: string
   clientEmail: string
   issueDate: string
+  paidAt: string
   dueDate: string
   due: string
   status: InvoiceStatus
@@ -48,6 +49,7 @@ type LegacyInvoice = {
   invoice_number?: string | null
   customer_name?: string | null
   customer_email?: string | null
+  paid_at?: string | null
   issue_date?: string | null
   due_date?: string | null
   status?: string | null
@@ -59,11 +61,15 @@ type LegacyInvoice = {
 }
 
 export async function loadInvoices() {
-  const invoices = await apiRequest<LegacyInvoice[]>('/api/invoices-v1')
-  return invoices.map(mapInvoice)
+  const invoices: InvoiceRecord[] = []
+  for (;;) {
+    const page = await apiRequest<LegacyInvoice[]>(`/api/invoices-v1?offset=${invoices.length}`)
+    invoices.push(...page.map(mapInvoice))
+    if (page.length < 200) return invoices
+  }
 }
 
-export async function saveInvoiceDraft(draft: InvoiceDraft, invoice: InvoiceRecord | null, sendAfterSave: boolean, attachments?: File[]) {
+export async function saveInvoiceDraft(draft: InvoiceDraft, invoice: InvoiceRecord | null, sendAfterSave: boolean, attachments?: File[], onSaved?: (saved: InvoiceRecord) => void) {
   if (!draft.title.trim()) {
     throw new Error('Invoice title is required.')
   }
@@ -88,13 +94,16 @@ export async function saveInvoiceDraft(draft: InvoiceDraft, invoice: InvoiceReco
     currency: draft.currency,
     tax_rate: Number(draft.taxRatePercent || 0) / 100,
     notes: draft.notes.trim(),
-    status: invoice?.status === 'Sent' ? 'sent' : 'draft',
+    status: invoice?.status === 'Sent' || invoice?.status === 'Overdue' ? 'sent' : 'draft',
     line_items: [
       {
         description: draft.lineItemDescription.trim() || draft.title.trim(),
         quantity,
         unit_price: unitPrice,
       },
+      ...(invoice?.lineItems.slice(1) || []).map(item => ({
+        description: item.description, quantity: item.quantity, unit_price: item.unitPrice,
+      })),
     ],
   })
 
@@ -102,6 +111,7 @@ export async function saveInvoiceDraft(draft: InvoiceDraft, invoice: InvoiceReco
     ? await apiRequest<LegacyInvoice>(`/api/invoices-v1/${invoice.id}`, { method: 'PUT', body })
     : await apiRequest<LegacyInvoice>('/api/invoices-v1', { method: 'POST', body })
 
+  onSaved?.(mapInvoice(saved))
   if (sendAfterSave) {
     await sendInvoice(saved.id, draft.clientEmail, draft.ccEmails, attachments)
     const refreshed = await apiRequest<LegacyInvoice>(`/api/invoices-v1/${saved.id}`)
@@ -186,6 +196,7 @@ function mapInvoice(row: LegacyInvoice): InvoiceRecord {
     invoiceNumber: row.invoice_number || '',
     client: row.customer_name || 'Client',
     clientEmail: row.customer_email || '',
+    paidAt: row.paid_at || '',
     issueDate: String(row.issue_date || '').slice(0, 10),
     dueDate: String(row.due_date || '').slice(0, 10),
     due: formatDate(String(row.due_date || '').slice(0, 10)),
