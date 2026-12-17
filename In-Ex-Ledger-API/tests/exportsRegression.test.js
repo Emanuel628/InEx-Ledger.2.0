@@ -253,6 +253,7 @@ function loadExportsRouter(options = {}) {
     }
     if (/exportEmailService\.js$/.test(requestName)) {
       return {
+        clearExportStaleReminderState: async () => {},
         sendExportGeneratedEmail: async (payload) => {
           state.generatedEmails.push(payload);
           if (options.generatedEmailError) {
@@ -410,8 +411,11 @@ function loadExportsRouter(options = {}) {
             throw new Error(`Unhandled pool SQL: ${sql}`);
           },
           async connect() {
+            const queryPool = this.query.bind(this);
             return {
               async query(sql, params) {
+                if (/SELECT revision FROM ledger_revisions/.test(sql)) return { rows: [{revision:"1"}] };
+                if (/^SELECT/i.test(sql.trim())) return queryPool(sql, params);
                 if (/INSERT INTO export_metadata/i.test(sql))
                   state.insertedMetadata = params;
                 if (/INSERT INTO exports/i.test(sql))
@@ -1087,10 +1091,6 @@ test("route secure-export generates a PDF via the same shared dataset pipeline a
     assert.equal(response.status, 200);
     assert.equal(response.headers["content-type"], "application/pdf");
     assert.match(response.body.toString("latin1"), /^%PDF-/);
-    // /secure-export historically queried vehicle_costs separately (after
-    // the shared batch) rather than as part of it; fetchExportSourceRows()
-    // reproduces that via tolerateMissingVehicleCosts, so the query still
-    // runs exactly once.
     assert.equal(fixture.state.vehicleCostsOnlyQueryCount, 1);
     assert.ok(Array.isArray(fixture.state.insertedSnapshot));
     assert.equal(fixture.state.insertedSnapshot[4], "workpaper");
@@ -1100,13 +1100,7 @@ test("route secure-export generates a PDF via the same shared dataset pipeline a
   }
 });
 
-// Regression coverage for the fetchExportSourceRows() parameterization added
-// when /secure-export was unified onto it: /generate lets a vehicle_costs
-// query failure propagate (fatal), while /secure-export has always tolerated
-// it (e.g. migration not yet applied) by falling back to no vehicle cost
-// rows. The unification must preserve this pre-existing divergence exactly,
-// not silently pick one behavior for both routes.
-test("route secure-export tolerates a vehicle_costs query failure that route generate does not", async () => {
+test("both export paths reject incomplete vehicle cost data", async () => {
   const secureFixture = loadExportsRouter({
     vehicleCostsError: "relation \"vehicle_costs\" does not exist",
   });
@@ -1120,8 +1114,8 @@ test("route secure-export tolerates a vehicle_costs query failure that route gen
         dateRange: { startDate: "2026-04-01", endDate: "2026-04-30" },
       });
 
-    assert.equal(response.status, 200);
-    assert.match(response.body.toString("latin1"), /^%PDF-/);
+    assert.equal(response.status, 500);
+    assert.equal(secureFixture.state.insertedExport == null, true);
   } finally {
     secureFixture.cleanup();
   }

@@ -2,7 +2,7 @@ name: Phase 7 Guardrails
 
 on:
   push:
-    branches: [main]
+    branches: [main, fix/ledger-integrity]
   pull_request:
     branches: [main]
 
@@ -97,6 +97,12 @@ jobs:
       - name: Verify redacted export storage
         working-directory: In-Ex-Ledger-API
         run: npm run verify:redacted-storage
+
+      - name: Run persisted ledger and frontend regression checks
+        working-directory: In-Ex-Ledger-API
+        run: |
+          INEX_TEST_DATABASE_URL="$DATABASE_URL" node --test tests/ledgerIntegrity.postgres.test.js
+          node --test frontend-v3/ledger-integrity.test.mjs
 
       - name: Run full API guardrail suite
         working-directory: In-Ex-Ledger-API

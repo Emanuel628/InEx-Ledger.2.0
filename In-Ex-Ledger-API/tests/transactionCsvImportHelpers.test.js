@@ -272,8 +272,8 @@ test("resolveCategoryId backfills missing canonical tax maps on existing categor
       if (/SELECT region FROM businesses/i.test(sql)) {
         return { rowCount: 1, rows: [{ region: "US" }] };
       }
-      if (/SELECT id FROM categories WHERE business_id = \$1 AND lower\(name\) = lower\(\$2\) LIMIT 1/i.test(sql)) {
-        return { rowCount: 1, rows: [{ id: "cat-existing" }] };
+      if (/SELECT id, kind FROM categories WHERE business_id = \$1 AND lower\(name\) = lower\(\$2\) LIMIT 1/i.test(sql)) {
+        return { rowCount: 1, rows: [{ id: "cat-existing", kind: "expense" }] };
       }
       if (/UPDATE categories/i.test(sql)) {
         return { rowCount: 1, rows: [] };
@@ -299,7 +299,7 @@ test("resolveCategoryId inserts canonical tax maps when auto-creating a category
       if (/SELECT region FROM businesses/i.test(sql)) {
         return { rowCount: 1, rows: [{ region: "US" }] };
       }
-      if (/SELECT id FROM categories WHERE business_id = \$1 AND lower\(name\) = lower\(\$2\) LIMIT 1/i.test(sql)) {
+      if (/SELECT id, kind FROM categories WHERE business_id = \$1 AND lower\(name\) = lower\(\$2\) LIMIT 1/i.test(sql)) {
         return { rowCount: 0, rows: [] };
       }
       if (/INSERT INTO categories \(id, business_id, name, kind, color, tax_map_us, tax_map_ca, created_at\)/i.test(sql)) {

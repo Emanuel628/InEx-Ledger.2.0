@@ -223,7 +223,7 @@ test("GET /api/transactions threads type, category, search, and period filters i
   assert.equal(res.body.period, "last-month");
   assert.equal(res.body.summary.transaction_count, 1);
 
-  const mainQuery = stubbedPool.calls.find((c) => /SELECT t\.id/.test(c.sql) && c.params.includes(categoryId));
+  const mainQuery = stubbedPool.calls.find((c) => /SELECT t\.id/.test(c.sql) && c.params.includes(categoryId) && c.params.includes("%stripe%"));
   assert.ok(mainQuery, "main SELECT should have been issued");
   assert.match(mainQuery.sql, /t\.category_id =/i);
   assert.match(mainQuery.sql, /t\.type =/i);

@@ -89,6 +89,8 @@ function normalizeRecurringPayload(payload = {}) {
   const clearedDefault = payload.cleared_default === true;
   const active = payload.active !== false;
 
+  const currency = payload.currency ? String(payload.currency).toUpperCase() : null;
+  if (currency && !["USD","CAD"].includes(currency)) return { valid: false, message: "Choose USD or CAD." };
   if (!description) {
     return { valid: false, message: "description is required" };
   }
@@ -120,6 +122,7 @@ function normalizeRecurringPayload(payload = {}) {
   return {
     valid: true,
     normalized: {
+      currency,
       description,
       note,
       cadence,
@@ -135,23 +138,25 @@ function normalizeRecurringPayload(payload = {}) {
   };
 }
 
-async function verifyTemplateOwnership(client, businessId, accountId, categoryId) {
+async function verifyTemplateOwnership(client, businessId, accountId, categoryId, type) {
   const [accountCheck, categoryCheck] = await Promise.all([
     client.query("SELECT id FROM accounts WHERE id = $1 AND business_id = $2", [accountId, businessId]),
-    client.query("SELECT id FROM categories WHERE id = $1 AND business_id = $2", [categoryId, businessId])
+    client.query("SELECT id FROM categories WHERE id = $1 AND business_id = $2 AND kind = $3", [categoryId, businessId, type])
   ]);
 
   if (!accountCheck.rowCount) {
     throw new RecurringTemplateValidationError("account_id does not belong to your business");
   }
   if (!categoryCheck.rowCount) {
-    throw new RecurringTemplateValidationError("category_id does not belong to your business");
+    throw new RecurringTemplateValidationError("Choose a category matching the transaction type and business");
   }
 }
 
 function mapRecurringRow(row) {
   return {
     id: row.id,
+    schedule_confirmed: row.schedule_confirmed !== false,
+    currency: row.currency,
     business_id: row.business_id,
     account_id: row.account_id,
     category_id: row.category_id,
@@ -173,13 +178,13 @@ function mapRecurringRow(row) {
 
 async function processDueRecurringTransactions(businessId) {
   const dueTemplates = await pool.query(
-     `SELECT id, business_id, account_id, category_id, amount, type, description, note,
+     `SELECT id, business_id, account_id, category_id, amount, type, description, note, currency, schedule_confirmed,
              cadence, start_date, next_run_date, end_date, last_run_date, cleared_default, active,
              created_at, updated_at
      FROM recurring_transactions
      WHERE business_id = $1
        AND deleted_at IS NULL
-       AND active = TRUE
+       AND active = TRUE AND schedule_confirmed
        AND next_run_date <= CURRENT_DATE
        AND (end_date IS NULL OR next_run_date <= end_date)
      ORDER BY next_run_date ASC`,
@@ -189,6 +194,21 @@ async function processDueRecurringTransactions(businessId) {
   for (const row of dueTemplates.rows) {
     await materializeTemplateRuns(businessId, row.id);
   }
+}
+
+async function postOccurrence(client, template, date) {
+  const encrypted = require("./encryptionService").encrypt(template.description);
+  return client.query(
+    `INSERT INTO transactions
+      (id,business_id,account_id,category_id,amount,type,cleared,description_encrypted,date,note,
+       recurring_transaction_id,recurring_occurrence_date,currency,converted_amount)
+     SELECT $1,b.id,$3,$4,$5,$6,$7,$8,$9,$10,$11,$9,
+            COALESCE($12::text, CASE WHEN b.region='CA' THEN 'CAD' ELSE 'USD' END),$5
+       FROM businesses b WHERE b.id=$2 RETURNING id`,
+    [crypto.randomUUID(), template.business_id, template.account_id, template.category_id,
+      template.amount, template.type, template.cleared_default === true, encrypted, date,
+      template.note || null, template.id, template.currency || null]
+  );
 }
 
 async function materializeTemplateRuns(businessId, templateId, options = {}) {
@@ -201,7 +221,7 @@ async function materializeTemplateRuns(businessId, templateId, options = {}) {
     }
 
     const templateResult = await client.query(
-      `SELECT id, business_id, account_id, category_id, amount, type, description, note,
+      `SELECT id, business_id, account_id, category_id, amount, type, description, note, currency, schedule_confirmed,
               cadence, start_date, next_run_date, end_date, last_run_date, cleared_default, active,
               created_at, updated_at
        FROM recurring_transactions
@@ -218,7 +238,7 @@ async function materializeTemplateRuns(businessId, templateId, options = {}) {
     }
 
     const template = templateResult.rows[0];
-    if (!template.active) {
+    if (!template.active || template.schedule_confirmed === false) {
       if (managesTransaction) {
         await client.query("COMMIT");
       }
@@ -234,6 +254,7 @@ async function materializeTemplateRuns(businessId, templateId, options = {}) {
     const endDate = template.end_date ? parseIsoDate(template.end_date) : null;
     const today = utcToday();
     let lastRunDate = template.last_run_date ? parseIsoDate(template.last_run_date) : null;
+    if (nextOccurrence && nextOccurrence < parseIsoDate(template.start_date)) nextOccurrence = parseIsoDate(template.start_date);
     if (!nextOccurrence || (template.end_date && !endDate)) {
       throw new RecurringTemplateValidationError("Invalid stored schedule date.");
     }
@@ -268,27 +289,7 @@ async function materializeTemplateRuns(businessId, templateId, options = {}) {
       );
 
       if (runInsert.rowCount) {
-        const transactionInsert = await client.query(
-          `INSERT INTO transactions
-             (id, business_id, account_id, category_id, amount, type, cleared,
-              description, date, note, recurring_transaction_id, recurring_occurrence_date)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-           RETURNING id`,
-          [
-            crypto.randomUUID(),
-            businessId,
-            template.account_id,
-            template.category_id,
-            template.amount,
-            template.type,
-            template.cleared_default === true,
-            template.description,
-            occurrenceDate,
-            template.note || null,
-            template.id,
-            occurrenceDate
-          ]
-        );
+        const transactionInsert = await postOccurrence(client, template, occurrenceDate);
 
         await client.query(
           `UPDATE recurring_transaction_runs
@@ -346,7 +347,7 @@ async function materializeNextTemplateRun(businessId, templateId) {
     await client.query("BEGIN");
 
     const templateResult = await client.query(
-      `SELECT id, business_id, account_id, category_id, amount, type, description, note,
+      `SELECT id, business_id, account_id, category_id, amount, type, description, note, currency, schedule_confirmed,
               cadence, start_date, next_run_date, end_date, last_run_date, cleared_default, active,
               created_at, updated_at
        FROM recurring_transactions
@@ -361,7 +362,7 @@ async function materializeNextTemplateRun(businessId, templateId) {
     }
 
     const template = templateResult.rows[0];
-    if (!template.active) {
+    if (!template.active || template.schedule_confirmed === false) {
       await client.query("ROLLBACK");
       return { found: true, created: false };
     }
@@ -370,7 +371,7 @@ async function materializeNextTemplateRun(businessId, templateId) {
 
     const occurrenceDate = parseIsoDate(template.next_run_date);
     const endDate = template.end_date ? parseIsoDate(template.end_date) : null;
-    if (!occurrenceDate || (endDate && occurrenceDate > endDate)) {
+    if (!occurrenceDate || occurrenceDate < parseIsoDate(template.start_date) || (endDate && occurrenceDate > endDate)) {
       await client.query("ROLLBACK");
       return { found: true, created: false };
     }
@@ -397,28 +398,7 @@ async function materializeNextTemplateRun(businessId, templateId) {
       return { found: true, created: false };
     }
 
-    const transactionInsert = await client.query(
-      `INSERT INTO transactions
-         (id, business_id, account_id, category_id, amount, type, cleared,
-          description, date, note, recurring_transaction_id, recurring_occurrence_date)
-       VALUES ($1, $2, $3, $4, $5, $6, $7,
-               $8, $9, $10, $11, $12)
-       RETURNING id`,
-      [
-        crypto.randomUUID(),
-        businessId,
-        template.account_id,
-        template.category_id,
-        template.amount,
-        template.type,
-        template.cleared_default === true,
-        template.description,
-        occurrenceDateText,
-        template.note || null,
-        template.id,
-        occurrenceDateText
-      ]
-    );
+    const transactionInsert = await postOccurrence(client, template, occurrenceDateText);
 
     await client.query(
       `UPDATE recurring_transaction_runs
@@ -459,7 +439,7 @@ function computeNextRunDateForUpdate(normalized, previousTemplate) {
 
   if (previousTemplate?.last_run_date) {
     const lastRun = parseIsoDate(previousTemplate.last_run_date);
-    if (lastRun) {
+    if (lastRun && lastRun >= startDate) {
       candidate = computeNextOccurrence(lastRun, normalized.cadence, startDate);
     }
   }

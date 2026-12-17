@@ -51,11 +51,12 @@ function buildReviewStatus(row) {
   const receiptCount = Number(row.receipt_count || 0);
   const txn = {
     ...row,
-    receipt_id: row.receipt_id || row.receiptId || (receiptCount > 0 ? "__review_receipt__" : null)
+    receipt_id: row.receipt_id || row.receiptId || (receiptCount > 0 || row.has_support ? "__review_receipt__" : null)
   };
   const category = row.category_id || row.category_name
     ? {
       id: row.category_id || row.categoryId || null,
+      kind: row.category_kind,
       name: row.category_name || row.categoryName || null,
       tax_map_us: row.tax_map_us ?? null,
       tax_map_ca: row.tax_map_ca ?? null

@@ -284,10 +284,12 @@ function Invoices(props: PageProps) {
                         </button>
                         {actionMenuId === invoice.id ? (
                           <div className="row-action-menu invoice-action-menu" role="menu">
-                            <button type="button" onClick={() => openDrawer(invoice)}>View / edit</button>
-                            <button type="button" onClick={() => handleSend(invoice)}>Send invoice</button>
-                            <button type="button" onClick={() => handleStatus(invoice, 'paid')}>Mark paid</button>
-                            <button type="button" onClick={() => handleStatus(invoice, 'void')}>Void invoice</button>
+                            {invoice.status !== 'Paid' && invoice.status !== 'Void' && <>
+                              <button type="button" onClick={() => openDrawer(invoice)}>View / edit</button>
+                              <button type="button" onClick={() => handleStatus(invoice, 'paid')}>Mark paid</button>
+                              <button type="button" onClick={() => handleStatus(invoice, 'void')}>Void invoice</button>
+                            </>}
+                            {invoice.status !== 'Void' && <button type="button" onClick={() => handleSend(invoice)}>Send invoice</button>}
                             <button className="is-danger" type="button" onClick={() => handleDelete(invoice)}>Delete invoice</button>
                           </div>
                         ) : null}

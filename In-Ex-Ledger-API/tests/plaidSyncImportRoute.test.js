@@ -55,7 +55,7 @@ function loadPlaidRouterWithState({
     async query(sql, params) {
       state.queries.push({ sql, params });
 
-      if (/SELECT id, external_account_id, currency\s+FROM accounts/i.test(sql)) {
+      if (/SELECT id, external_account_id\s+FROM accounts/i.test(sql)) {
         return {
           rows: missingPlaidAccount ? [] : [{ id: accountId, external_account_id: "plaid-account-1", currency: "USD" }],
           rowCount: missingPlaidAccount ? 0 : 1
@@ -82,7 +82,7 @@ function loadPlaidRouterWithState({
         return { rows: [], rowCount: 0 };
       }
 
-      if (/SELECT id FROM categories WHERE business_id = \$1 AND lower\(name\) = lower\(\$2\) LIMIT 1/i.test(sql)) {
+      if (/SELECT id FROM categories WHERE business_id = \$1 AND lower\(name\) = lower\(\$2\) AND kind=\$3 LIMIT 1/i.test(sql)) {
         const name = params[1];
         return { rows: [{ id: categoryIdByName.get(name) }], rowCount: 1 };
       }
@@ -102,7 +102,7 @@ function loadPlaidRouterWithState({
         return { rows: [{ id: `txn-${state.inserted.length}` }], rowCount: 1 };
       }
 
-      if (/SELECT t.account_id, t.category_guess, a.currency/i.test(sql)) {
+      if (/SELECT t.account_id, t.category_guess, t.currency/i.test(sql)) {
         return {
           rows: [{
             account_id: accountId,

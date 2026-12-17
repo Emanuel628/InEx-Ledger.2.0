@@ -54,13 +54,6 @@ router.put("/:transactionId", asyncRoute(async (req, res) => {
     throw new ApiError(404, "Transaction not found.");
   }
 
-  // Fetch the transaction amount for actual-method deduction calculation
-  const txRow = await pool.query(
-    `SELECT amount FROM transactions WHERE id = $1`,
-    [req.params.transactionId]
-  );
-  const amount = txRow.rows[0]?.amount;
-
   // Resolve business region for rate lookups
   const bizRow = await pool.query(
     `SELECT region FROM businesses WHERE id = $1`,
@@ -80,7 +73,7 @@ router.put("/:transactionId", asyncRoute(async (req, res) => {
   }
 
   if (normalizedMethod === "mileage") {
-    if (distance == null || Number(distance) <= 0) {
+    if (!Number.isFinite(Number(distance)) || Number(distance) <= 0) {
       throw new ApiError(400, "distance is required and must be positive for the mileage method.");
     }
     if (distance_unit && !VALID_DISTANCE_UNITS.has(distance_unit)) {
@@ -102,7 +95,6 @@ router.put("/:transactionId", asyncRoute(async (req, res) => {
       distance: distance != null ? Number(distance) : null,
       distanceUnit: distance_unit || "mi",
       businessUsePct: business_use_pct != null ? Number(business_use_pct) : null,
-      amount,
       region
     });
   } catch (err) {

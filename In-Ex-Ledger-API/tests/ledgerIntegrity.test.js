@@ -21,3 +21,20 @@ test("bank amounts require a complete unambiguous value and valid day", () => {
   assert.equal(normalizeDate("02/30/2026"), null);
   assert.equal(normalizeDate("2024-02-29"), "2024-02-29");
 });
+
+test("CSV rejects ambiguous column boundaries before any import", () => {
+  const { parseCsv } = require("../services/transactionCsvImportService");
+  const header = "Date,Description,Amount\n2025-01-01,Shop,";
+  assert.equal(parseCsv(header + '"1,234.56"')[0].amount, "1,234.56");
+  for (const value of [header + "1,234.56", header + '"123', "Date,Amount,Amount\n2025-01-01,1,2"]) {
+    assert.throws(() => parseCsv(value), { status: 400 });
+  }
+});
+
+test("edited schedules respect future start and unsupported periods fail explicitly", () => {
+  const { computeNextRunDateForUpdate } = require("../services/recurringTransactionsService");
+  const result = computeNextRunDateForUpdate({startDate:"2090-01-01",cadence:"monthly",active:true},{last_run_date:"2026-10-01"});
+  assert.equal(result.nextRunDate,"2090-01-01");
+  assert.throws(() => require("../utils/fiscalYear").buildFiscalYearBounds(2025,"02-31"));
+  assert.throws(() => require("../utils/mileageRates").getIrsRate(2010), {status:400});
+});

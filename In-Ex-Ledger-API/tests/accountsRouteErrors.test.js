@@ -235,7 +235,7 @@ test("DELETE /:id rolls back and returns a generic 500 when the transaction fail
         rolledBack = true;
         return {};
       }
-      if (/UPDATE transactions SET account_id/i.test(sql)) {
+      if (/DELETE FROM accounts/i.test(sql)) {
         throw new Error("connection reset");
       }
       return { rows: [], rowCount: 0 };

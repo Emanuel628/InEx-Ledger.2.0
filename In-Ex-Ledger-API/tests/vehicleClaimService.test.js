@@ -66,6 +66,7 @@ test("upsertVehicleClaimDetail locks the business-year election before conflict 
       if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") {
         return { rows: [], rowCount: 0 };
       }
+      if (/FOR UPDATE OF t/.test(sql)) return { rows: [{year:2026,region:"US",basis:500,locked:false}] };
       if (/pg_advisory_xact_lock/.test(sql)) {
         return { rows: [], rowCount: 1 };
       }
@@ -98,10 +99,11 @@ test("upsertVehicleClaimDetail locks the business-year election before conflict 
 
   assert.deepEqual(row, { id: "detail-1", claim_method: "actual" });
   assert.equal(queries[0].sql, "BEGIN");
-  assert.match(queries[1].sql, /pg_advisory_xact_lock/);
-  assert.deepEqual(queries[1].params, ["vehicle-claim-election:biz-1:2026"]);
-  assert.match(queries[2].sql, /SELECT claim_method/);
-  assert.match(queries[3].sql, /INSERT INTO vehicle_expense_details/);
+  assert.match(queries[1].sql, /FOR UPDATE OF t/);
+  assert.match(queries[2].sql, /pg_advisory_xact_lock/);
+  assert.deepEqual(queries[2].params, ["vehicle-claim-election:biz-1:2026"]);
+  assert.match(queries[3].sql, /SELECT claim_method/);
+  assert.match(queries[4].sql, /INSERT INTO vehicle_expense_details/);
   assert.equal(queries.at(-1).sql, "COMMIT");
   assert.equal(client.releaseCalled, true);
 });

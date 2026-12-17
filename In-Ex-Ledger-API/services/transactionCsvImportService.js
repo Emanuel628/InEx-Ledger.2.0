@@ -19,6 +19,7 @@ function parseCsv(text) {
     return [];
   }
 
+  const invalid = message => { throw new (require("../utils/apiError").ApiError)(400, message); };
   const rows = [];
   let row = [];
   let cell = "";
@@ -32,6 +33,13 @@ function parseCsv(text) {
         cell += '"';
         i += 1;
       } else {
+        if (!inQuote && cell.trim()) invalid("Unexpected quote in CSV record " + (rows.length + 1));
+        if (inQuote) {
+          let next = i + 1;
+          while (source[next] === " " || source[next] === "\t") next++;
+          if (next < source.length && source[next] !== "," && source[next] !== "\n")
+            invalid("Unexpected text after closing quote in record " + (rows.length + 1));
+        }
         inQuote = !inQuote;
       }
       continue;
@@ -61,12 +69,15 @@ function parseCsv(text) {
     rows.push(row);
   }
 
+  if (inQuote) invalid("Unclosed quote in CSV record " + rows.length);
   if (rows.length < 2) {
     return [];
   }
 
   const headers = rows[0].map((header) => String(header || "").toLowerCase().replace(/[^a-z0-9_$]/g, "_"));
-  return rows.slice(1).map((cells) => {
+  if (new Set(headers).size !== headers.length) invalid("Duplicate CSV column names.");
+  return rows.slice(1).map((cells, index) => {
+    if (cells.length !== headers.length) invalid("Wrong column count in CSV record " + (index + 2));
     const mapped = {};
     headers.forEach((header, index) => {
       mapped[header] = cells[index] ?? "";

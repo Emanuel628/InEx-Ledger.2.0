@@ -440,6 +440,8 @@ async function assertUnlockedBusinessDates(businessId, ...dates) {
 }
 
 function toTransactionMutationApiError(err, fallbackMessage) {
+  if (err?.code === "23514" && err.message.includes("vehicle claim")) return new ApiError(409, "Resolve the linked vehicle claim before changing year or type.");
+  if (err?.constraint === "transaction_category_kind") return new ApiError(400, "Category type mismatch.");
   if (err instanceof AccountingPeriodLockedError) {
     return new ApiError(err.status, err.message, {
       code: err.code,
@@ -515,51 +517,70 @@ router.get("/", asyncRoute(async (req, res) => {
   // Resolve protected description matches within the user's business scope.
   // Only ids reach SQL so counts and pages use the same predicate.
   if (filters.search) {
-    const protectedRows = await pool.query(
-      `SELECT id, description_encrypted FROM transactions
-        WHERE business_id = ANY($1::uuid[]) AND deleted_at IS NULL
-          AND description_encrypted IS NOT NULL AND NOT COALESCE(is_void, false)`,
-      [scope.businessIds]
-    );
+    const scopeFilter = buildTransactionListWhereClause(scope.businessIds, { ...filters, search: "" });
     const needle = filters.search.toLowerCase();
-    filters.descriptionIds = protectedRows.rows.filter(row =>
-      String(tryDecrypt(row.description_encrypted) || "").toLowerCase().includes(needle)
-    ).map(row => row.id);
+    filters.descriptionIds = [];
+    let cursor = null;
+    do {
+      if (req.aborted || res.destroyed) return;
+      const page = await pool.query(
+        `SELECT t.id, t.description_encrypted FROM transactions t
+           LEFT JOIN accounts a ON a.id = t.account_id
+           LEFT JOIN categories c ON c.id = t.category_id
+          WHERE ${scopeFilter.whereSql} AND t.description_encrypted IS NOT NULL
+            AND ($${scopeFilter.params.length + 1}::uuid IS NULL OR t.id > $${scopeFilter.params.length + 1})
+          ORDER BY t.id LIMIT 500`,
+        [...scopeFilter.params, cursor]
+      );
+      for (const row of page.rows) {
+        if (String(tryDecrypt(row.description_encrypted) || "").toLowerCase().includes(needle)) {
+          filters.descriptionIds.push(row.id);
+        }
+      }
+      cursor = page.rows.length === 500 ? page.rows.at(-1).id : null;
+    } while (cursor);
   }
   const { whereSql, params: filterParams } = buildTransactionListWhereClause(scope.businessIds, filters);
-  const reviewSourceQuery = buildTransactionReviewSourceQuery(whereSql, filterParams);
-  const reviewSourceResult = await pool.query(reviewSourceQuery.sql, reviewSourceQuery.params);
+  // Bound the work per database read without dropping older review matches.
+  const reviewSummary = buildReviewSummary([]);
+  const reviewFilteredIds = [];
+  let after = null;
+  do {
+    const predicate = after ? whereSql + " AND t.id > $" + (filterParams.length + 1) + "::uuid" : whereSql;
+    const page = buildTransactionReviewSourceQuery(predicate, after ? [...filterParams, after] : filterParams);
+    const { rows } = await pool.query(page.sql + " LIMIT 2000", page.params);
+    const counts = buildReviewSummary(rows);
+    for (const key of Object.keys(counts)) reviewSummary[key] += counts[key];
+    if (filters.review) {
+      for (const row of rows) if (matchesReviewFilter(row, filters.review)) reviewFilteredIds.push(row.id);
+    }
+    after = rows.length === 2000 ? rows.at(-1).id : null;
+    if (req.aborted || res.destroyed) return;
+  } while (after);
 
-    const reviewSourceRows = reviewSourceResult.rows || [];
-    const reviewSummary = buildReviewSummary(reviewSourceRows);
-    const reviewFilteredRows = filters.review
-      ? reviewSourceRows.filter((row) => matchesReviewFilter(row, filters.review))
-      : reviewSourceRows;
-    const reviewFilteredIds = reviewFilteredRows.map((row) => row.id);
+  const { whereSql: finalWhereSql, params: finalFilterParams } = buildFinalTransactionWhereClause(
+    whereSql,
+    filterParams,
+    filters.review,
+    reviewFilteredIds
+  );
 
-    const { whereSql: finalWhereSql, params: finalFilterParams } = buildFinalTransactionWhereClause(
-      whereSql,
-      filterParams,
-      filters.review,
-      reviewFilteredIds
-    );
+  const listQuery = buildTransactionListQuery(
+    finalWhereSql,
+    finalFilterParams,
+    filters.limit,
+    filters.offset,
+    TRANSACTION_JOIN_CLAUSE_SQL
+  );
+  const result = await pool.query(listQuery.sql, listQuery.params);
 
-    const listQuery = buildTransactionListQuery(
-      finalWhereSql,
-      finalFilterParams,
-      filters.limit,
-      filters.offset,
-      TRANSACTION_JOIN_CLAUSE_SQL
-    );
-    const result = await pool.query(listQuery.sql, listQuery.params);
+  const summaryQuery = buildTransactionSummaryQuery(finalWhereSql, finalFilterParams);
+  const summaryResult = await pool.query(summaryQuery.sql, summaryQuery.params);
 
-    const summaryQuery = buildTransactionSummaryQuery(finalWhereSql, finalFilterParams);
-    const summaryResult = await pool.query(summaryQuery.sql, summaryQuery.params);
-
-    const summaryRow = summaryResult.rows[0] || {};
-    const total = filters.review
-      ? reviewFilteredRows.length
-      : Number(summaryRow.transaction_count || 0);
+  const summaryRow = summaryResult.rows[0] || {};
+  const total = filters.review
+    ? reviewFilteredIds.length
+    : Number(summaryRow.transaction_count || 0);
 
   res.status(200).json({
     data: result.rows.map(decryptTransactionRow),
@@ -1058,7 +1079,7 @@ router.delete("/:id", asyncRoute(async (req, res) => {
       businessId,
       transactionId: req.params.id,
       userId: req.user.id,
-      reason: req.body?.reason || null
+      reason: "manual_delete"
     });
 
     if (!archived) {
@@ -1087,7 +1108,7 @@ router.post("/undo-delete", asyncRoute(async (req, res) => {
           AND deleted_at IS NOT NULL
           AND (is_void = true OR is_void IS NULL)
           AND (is_adjustment = false OR is_adjustment IS NULL)
-          AND deleted_reason IS DISTINCT FROM 'bulk_delete_all'
+          AND deleted_reason = 'manual_delete'
         ORDER BY deleted_at DESC, voided_at DESC, created_at DESC
         LIMIT $2`,
       [businessId, TRANSACTION_UNDO_STACK_LIMIT]
@@ -1547,8 +1568,8 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
         return categoryId;
       }
       const existing = await db.query(
-        "SELECT id, color, tax_map_us, tax_map_ca FROM categories WHERE business_id = $1 AND lower(name) = lower($2) LIMIT 1",
-        [businessId, name]
+        "SELECT id, color, tax_map_us, tax_map_ca FROM categories WHERE business_id = $1 AND lower(name) = lower($2) AND kind=$3 LIMIT 1",
+        [businessId, name, kind]
       );
       if (existing.rowCount) {
         const row = existing.rows[0];
@@ -1573,8 +1594,8 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
       );
       if (!result.rowCount) {
         result = await db.query(
-          "SELECT id, color, tax_map_us, tax_map_ca FROM categories WHERE business_id = $1 AND lower(name) = lower($2) LIMIT 1",
-          [businessId, name]
+          "SELECT id, color, tax_map_us, tax_map_ca FROM categories WHERE business_id = $1 AND lower(name) = lower($2) AND kind=$3 LIMIT 1",
+          [businessId, name, kind]
         );
       }
       const row = result.rows[0] || null;

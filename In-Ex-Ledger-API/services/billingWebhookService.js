@@ -80,11 +80,11 @@ async function syncSubscriptionEvent(event, object, deps) {
   }
 
   const previousSubscription = await getSubscriptionSnapshotForBusiness(
-    businessId,
+    businessId, deps.client,
   ).catch(() => null);
-  await syncStripeSubscriptionForBusiness(businessId, object);
+  await syncStripeSubscriptionForBusiness(businessId, object, deps.client);
   const updatedSubscription = await getSubscriptionSnapshotForBusiness(
-    businessId,
+    businessId, deps.client,
   ).catch(() => null);
 
   if (updatedSubscription?.isTrialing && !previousSubscription?.isTrialing) {
@@ -138,13 +138,13 @@ async function handleSubscriptionDeleted(object, deps) {
   const periodEndSeconds = object?.current_period_end;
   const periodEndMs = periodEndSeconds ? periodEndSeconds * 1000 : 0;
   if (periodEndMs > Date.now()) {
-    await syncStripeSubscriptionForBusiness(businessId, object);
+    await syncStripeSubscriptionForBusiness(businessId, object, deps.client);
     logInfo(
       "Stripe subscription deleted mid-period - synced canceled state, access preserved until period end for business:",
       businessId,
     );
   } else {
-    await setFreePlanForBusiness(businessId);
+    await setFreePlanForBusiness(businessId, deps.client);
     logInfo("Stripe subscription deleted - set free plan for business:", businessId);
   }
 }
@@ -160,16 +160,16 @@ async function handleCheckoutCompleted(object, deps) {
   }
 
   if (object?.customer) {
-    await updateStripeCustomerForBusiness(businessId, object.customer);
+    await updateStripeCustomerForBusiness(businessId, object.customer, deps.client);
   }
   const sub = await stripeGet(
     `/subscriptions/${encodeURIComponent(subscriptionId)}`,
   ).catch(() => null);
   if (!sub || sub.error) {
-    return;
+    throw new Error("Subscription lookup failed");
   }
 
-  await syncStripeSubscriptionForBusiness(businessId, sub);
+  await syncStripeSubscriptionForBusiness(businessId, sub, deps.client);
   await deps.sendBillingEmail({
     businessId,
     kind: "activated",
@@ -189,7 +189,7 @@ async function handleCheckoutCompleted(object, deps) {
   logInfo("Stripe checkout.session.completed synced for business:", businessId);
 }
 
-async function syncInvoiceSubscription(subscriptionId, businessId) {
+async function syncInvoiceSubscription(subscriptionId, businessId, client) {
   if (!subscriptionId || !businessId) {
     return null;
   }
@@ -197,9 +197,9 @@ async function syncInvoiceSubscription(subscriptionId, businessId) {
     `/subscriptions/${encodeURIComponent(subscriptionId)}`,
   ).catch(() => null);
   if (!sub || sub.error) {
-    return null;
+    throw new Error("Subscription lookup failed");
   }
-  await syncStripeSubscriptionForBusiness(businessId, sub);
+  await syncStripeSubscriptionForBusiness(businessId, sub, client);
   return sub;
 }
 
@@ -207,7 +207,7 @@ async function handleInvoicePaymentSucceeded(object, deps) {
   const businessId = object?.customer
     ? await deps.findBusinessByStripeCustomerId(object.customer)
     : null;
-  const sub = await syncInvoiceSubscription(object?.subscription, businessId);
+  const sub = await syncInvoiceSubscription(object?.subscription, businessId, deps.client);
   if (!sub) {
     return;
   }
@@ -244,7 +244,7 @@ async function handleZeroDollarInvoicePaid(object, deps) {
   const businessId = object?.customer
     ? await deps.findBusinessByStripeCustomerId(object.customer)
     : null;
-  const sub = await syncInvoiceSubscription(object?.subscription, businessId);
+  const sub = await syncInvoiceSubscription(object?.subscription, businessId, deps.client);
   if (sub) {
     logInfo("Stripe invoice.paid ($0 invoice) synced for business:", businessId);
   }

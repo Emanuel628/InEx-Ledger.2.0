@@ -672,7 +672,7 @@ async function startServer() {
     try {
       const { rows } = await require("./db.js").pool.query(
         `SELECT DISTINCT business_id FROM recurring_transactions
-          WHERE active AND deleted_at IS NULL AND next_run_date <= CURRENT_DATE
+          WHERE active AND schedule_confirmed AND deleted_at IS NULL AND next_run_date <= CURRENT_DATE
             AND (end_date IS NULL OR next_run_date <= end_date)`
       );
       for (const { business_id } of rows) {
@@ -692,6 +692,17 @@ async function startServer() {
     }
   }
   void scheduleDueEntries();
+  async function maintainLedger() {
+    try {
+      await require("./services/ledgerMaintenance").drain();
+      await require("./routes/billing.routes").deliverBillingNotices();
+    } catch (error) {
+      logError("Ledger maintenance will retry", { message: error.message });
+    } finally {
+      setTimeout(maintainLedger, 60000).unref();
+    }
+  }
+  void maintainLedger();
 
   server = app.listen(PORT, () => {
     logInfo(`API running on port ${PORT}`);

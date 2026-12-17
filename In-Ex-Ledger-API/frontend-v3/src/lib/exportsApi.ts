@@ -33,7 +33,7 @@ export type ExportHistoryItem = {
   format: 'PDF' | 'CSV'
   mode: string
   period: string
-  status: 'Current' | 'Stale'
+  status: 'Current' | 'Stale' | 'Unverified'
   generated: string
 }
 
@@ -161,7 +161,7 @@ function mapDatasetSummary(dataset: DatasetResponse): ExportDatasetSummary {
 
 function mapHistoryItem(item: LegacyHistory): ExportHistoryItem {
   const exportType = String(item.export_type || 'pdf').toLowerCase()
-  const status = item.invalidated_at || item.snapshot_status === 'stale' ? 'Stale' : 'Current'
+  const status = item.invalidated_at || ['stale', 'invalidated'].includes(item.snapshot_status || '') ? 'Stale' : item.snapshot_status === 'snapshotted' ? 'Current' : 'Unverified'
   return {
     id: item.id,
     name: item.filename || defaultHistoryName(exportType, item.start_date, item.end_date),

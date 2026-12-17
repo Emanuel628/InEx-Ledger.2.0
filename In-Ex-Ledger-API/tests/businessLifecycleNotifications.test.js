@@ -207,11 +207,14 @@ function loadBusinessesRouterFixture(options = {}) {
             return { rows: [], rowCount: 0 };
           },
           async connect() {
+            const queryPool = this.query.bind(this);
             return {
-              async query(sql) {
+              async query(sql, params) {
+                if (/SELECT active_business_id/.test(sql)) return { rows: [{ active_business_id: "biz_keep_002" }] };
+                if (/SELECT id, name FROM businesses|SELECT id\s+FROM businesses/.test(sql)) return queryPool(sql, params);
                 if (/SELECT pg_advisory_xact_lock/i.test(sql)) return { rows: [], rowCount: 1 };
                 if (/SELECT COUNT\(\*\)::int AS count FROM businesses/i.test(sql)) {
-                  return { rows: [{ count: options.businessCount ?? 1 }], rowCount: 1 };
+                  return { rows: [{ count: options.currentBusinessCount ?? options.businessCount ?? 1 }], rowCount: 1 };
                 }
                 if (/SELECT storage_path FROM receipts/i.test(sql)) return { rows: [], rowCount: 0 };
                 return { rows: [], rowCount: 0 };
@@ -319,7 +322,7 @@ test("business deletion sends a lifecycle email with the updated zero-dollar tot
   }
 });
 
-test("business deletion succeeds even when Stripe slot sync fails", async () => {
+test("business deletion rolls back when Stripe slot sync fails", async () => {
   process.env.RESEND_API_KEY = process.env.RESEND_API_KEY || "re_test_123";
   process.env.APP_BASE_URL = process.env.APP_BASE_URL || "https://www.inexledger.com";
 
@@ -347,10 +350,9 @@ test("business deletion succeeds even when Stripe slot sync fails", async () => 
       .delete("/api/businesses/biz_main_001")
       .send({ password: "secret" });
 
-    assert.equal(response.status, 200);
+    assert.equal(response.status, 503);
     assert.equal(fixture.state.stripeSyncFailed, true);
-    assert.equal(fixture.sentEmails.length, 1);
-    assert.equal(fixture.sentEmails[0].subject, "business:deleted");
+    assert.equal(fixture.sentEmails.length, 0);
   } finally {
     fixture.cleanup();
   }

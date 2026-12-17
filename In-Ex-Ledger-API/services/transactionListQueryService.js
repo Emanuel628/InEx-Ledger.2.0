@@ -16,6 +16,11 @@ const TRANSACTIONS_DEFAULT_LIMIT = 100;
 const TRANSACTIONS_CAPPED_LIMIT = 5000;
 const VALID_TRANSACTION_PERIODS = new Set(["this-month", "last-month", "ytd", "all"]);
 
+function validDay(day) {
+  const date = new Date(day);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0,10) === day;
+}
+
 function getTransactionPeriodBounds(period, now = new Date()) {
   const year = now.getUTCFullYear();
   const month = now.getUTCMonth();
@@ -37,7 +42,7 @@ function getTransactionPeriodBounds(period, now = new Date()) {
   if (period === "ytd") {
     return {
       start: new Date(Date.UTC(year, 0, 1, 0, 0, 0, 0)).toISOString().slice(0, 10),
-      end: new Date(Date.UTC(year + 1, 0, 1, 0, 0, 0, 0)).toISOString().slice(0, 10)
+      end: new Date(Date.UTC(year, month, now.getUTCDate() + 1)).toISOString().slice(0, 10)
     };
   }
 
@@ -73,10 +78,10 @@ function buildTransactionListFilters(query, now = new Date()) {
   if (!VALID_TRANSACTION_PERIODS.has(period)) {
     return { valid: false, error: "Invalid period filter." };
   }
-  if (startDate && !/^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
+  if (startDate && !validDay(startDate)) {
     return { valid: false, error: "Invalid start_date." };
   }
-  if (endDate && !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+  if (endDate && !validDay(endDate)) {
     return { valid: false, error: "Invalid end_date." };
   }
   if (startDate && endDate && startDate > endDate) {
@@ -211,6 +216,7 @@ function buildTransactionReviewSourceQuery(whereSql, filterParams) {
           b.region AS business_region,
           t.category_id,
           c.name AS category_name,
+          c.kind AS category_kind,
           c.tax_map_us,
           c.tax_map_ca,
           t.amount,
@@ -220,8 +226,13 @@ function buildTransactionReviewSourceQuery(whereSql, filterParams) {
           t.tax_treatment,
           t.personal_use_pct,
           t.review_status,
+          t.receipt_status,
           t.payer_name,
           t.tax_form_type,
+          EXISTS (SELECT 1 FROM support_artifacts sa WHERE sa.transaction_id=t.id
+            AND sa.business_id=t.business_id AND sa.artifact_type IN ('receipt','invoice')
+            AND sa.review_status IS DISTINCT FROM 'rejected'
+            AND sa.storage_status IS DISTINCT FROM 'deleted') AS has_support,
           COALESCE(rc.receipt_count, 0)::int AS receipt_count
      FROM transactions t
      JOIN businesses b ON b.id = t.business_id
@@ -234,8 +245,7 @@ function buildTransactionReviewSourceQuery(whereSql, filterParams) {
         GROUP BY transaction_id
      ) rc ON rc.transaction_id = t.id
     WHERE ${whereSql}
-    ORDER BY t.date DESC, t.created_at DESC
-    LIMIT 50000`,
+    ORDER BY t.id`,
     params: filterParams
   };
 }

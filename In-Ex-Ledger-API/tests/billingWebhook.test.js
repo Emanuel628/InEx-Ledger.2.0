@@ -85,7 +85,14 @@ function loadBillingRouter(options = {}) {
     if (requestName === "../db.js" || /db\.js$/.test(requestName)) {
       return {
         pool: {
+          async connect() { return { query: this.query.bind(this), release() {} }; },
           async query(sql, params = []) {
+            if (/SELECT 1 FROM stripe_webhook_events/.test(sql)) return { rowCount: 1 };
+            if (/INSERT INTO billing_notices/.test(sql)) {
+              state.notice = { event_id: params[0], kind: params[1], payload: params[3] };
+              return { rowCount: 1 };
+            }
+            if (/UPDATE billing_notices/.test(sql)) return { rows: state.notice ? [state.notice] : [] };
             // stripe_webhook_events INSERT
             if (/INSERT INTO stripe_webhook_events/i.test(sql)) {
               return { rowCount: state.reserveResult ? 1 : 0 };
@@ -559,7 +566,7 @@ test("webhook: invoice.payment_failed sends an email that directs the user to up
     assert.equal(fixture.state.emailSends[0].to, "owner@example.com");
     assert.equal(fixture.state.emailSends[0].from, "InEx Ledger <noreply@inexledger.com>");
     assert.equal(fixture.state.emailDeliveryReservations.length, 1);
-    assert.match(fixture.state.emailDeliveryReservations[0].params[0], /^billing-lifecycle:biz_test_lookup:/);
+    assert.match(fixture.state.emailDeliveryReservations[0].params[0], /^webhook:biz_test_lookup:/);
     assert.equal(fixture.state.emailDeliveryReservations[0].params[1], "billing.lifecycle");
     assert.equal(fixture.state.emailDeliveryUpdates.length, 1);
     assert.match(fixture.state.emailDeliveryUpdates[0].sql, /SET status = 'sent'/i);

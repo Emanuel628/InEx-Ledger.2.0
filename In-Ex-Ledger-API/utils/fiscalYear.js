@@ -13,6 +13,12 @@ function normalizeFiscalYearStart(value) {
     return { valid: true, value: null };
   }
 
+  // An annual boundary must exist even in non-leap years.
+  const suffix = raw.slice(-5);
+  if (!FISCAL_YEAR_START_RE.test(suffix) ||
+      new Date("2001-" + suffix + "T00:00:00Z").toISOString().slice(5,10) !== suffix) {
+    return { valid: false, error: "fiscal_year_start must exist every year." };
+  }
   if (FISCAL_YEAR_START_RE.test(raw)) {
     return { valid: true, value: raw };
   }
@@ -38,6 +44,7 @@ function buildFiscalYearBounds(year, fiscalYearStart) {
   }
 
   const normalizedFiscalYear = normalizeFiscalYearStart(fiscalYearStart);
+  if (!normalizedFiscalYear.valid) throw new RangeError(normalizedFiscalYear.error);
   const resolvedStart = normalizedFiscalYear.valid && normalizedFiscalYear.value
     ? normalizedFiscalYear.value
     : "01-01";

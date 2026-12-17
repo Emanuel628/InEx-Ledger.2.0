@@ -267,7 +267,23 @@ function uniqueIds(values) {
   return Array.from(new Set((values || []).map((value) => String(value || "").trim()).filter(Boolean)));
 }
 
-async function createExportSnapshot({
+async function createExportSnapshot(input) {
+  if (input.executor && input.executor !== pool) return insertSnapshot(input);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const id = await insertSnapshot({ ...input, executor: client });
+    await client.query("COMMIT");
+    return id;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function insertSnapshot({
   exportId,
   businessId,
   userId,
@@ -321,9 +337,9 @@ async function createExportSnapshot({
     ]
   );
 
-  if (itemRows.length) {
+  for (let offset = 0; offset < itemRows.length; offset += 2000) {
     const values = [];
-    const placeholders = itemRows.map((row, index) => {
+    const placeholders = itemRows.slice(offset, offset + 2000).map((row, index) => {
       const id = crypto.randomUUID();
       const base = index * 5;
       const itemHash = hashValue({ itemType: row.itemType, itemId: row.itemId });
@@ -337,7 +353,7 @@ async function createExportSnapshot({
     );
   }
 
-  await clearExportStaleReminderState(businessId, executor).catch(() => {});
+  await clearExportStaleReminderState(businessId, executor);
 
   return snapshotId;
 }
@@ -348,6 +364,8 @@ async function invalidateSnapshotsForBusiness({
   executor = pool
 }) {
   if (!businessId) return 0;
+  // The transaction trigger already handled the precise old and new periods.
+  if (reason === "Transactions changed after export.") return 0;
   const result = await executor.query(
     `UPDATE export_snapshots
         SET status = 'invalidated',

@@ -1,6 +1,4 @@
 const crypto = require("crypto");
-const fs = require("fs");
-const path = require("path");
 const express = require("express");
 const { pool } = require("../db.js");
 const { requireAuth, requireMfaIfEnabled } = require("../middleware/auth.middleware.js");
@@ -11,7 +9,6 @@ const { verifyPassword } = require("../utils/authUtils.js");
 const { logError } = require("../utils/logger.js");
 const { ApiError, asyncRoute } = require("../utils/apiError.js");
 const { decrypt } = require("../services/encryptionService.js");
-const { isManagedReceiptPath } = require("../services/receiptStorage.js");
 const { neutralizeFormulaCell } = require("../services/csvExportService.js");
 const { sendPrivacyActivityEmail } = require("../services/privacyEmailService.js");
 
@@ -21,16 +18,6 @@ router.use(requireCsrfProtection);
 router.use(createDataApiLimiter());
 
 const MAX_USER_AGENT_LENGTH = 512;
-const EXPORT_STORAGE_DIR = path.resolve(process.cwd(), "storage", "exports");
-
-function isManagedExportPath(filePath) {
-  if (typeof filePath !== "string" || !filePath) {
-    return false;
-  }
-  const resolvedPath = path.resolve(filePath);
-  return resolvedPath.startsWith(EXPORT_STORAGE_DIR + path.sep);
-}
-
 /**
  * Append an entry to the immutable user_action_audit_log.
  *
@@ -467,6 +454,7 @@ router.post("/export", requireMfaIfEnabled, asyncRoute(async (req, res) => {
       return rest;
     }),
     adjustmentHistory: adjustmentsResult.rows,
+    amountChanges: (await pool.query("SELECT * FROM ledger_amount_changes WHERE business_id = ANY($1::uuid[]) ORDER BY changed_at", [businessIds])).rows,
     mileage: mileageResult.rows,
     vehicleCosts: vehicleCostResult.rows,
     recurringTransactions: recurringResult.rows,
@@ -487,9 +475,8 @@ router.post("/export", requireMfaIfEnabled, asyncRoute(async (req, res) => {
 
 /**
  * POST /api/privacy/erase
- * Right to Be Forgotten: scrub all Personally Identifiable Information (name,
- * email, password) while preserving anonymised financial records (transaction
- * IDs, amounts, dates, categories) required for tax audits.
+ * Scrub credentials, owner contact and selected text fields. Business and
+ * accounting records including supporting files are retained.
  *
  * Audit trail: the erasure request is logged in user_action_audit_log before
  * any data is modified so that compliance teams have a permanent record.
@@ -526,18 +513,6 @@ router.post("/erase", requireMfaIfEnabled, asyncRoute(async (req, res) => {
     throw err;
   }
 
-  // Resolve businesses before starting the transaction so it does not
-  // execute inside the transaction (avoids lock contention and keeps the
-  // transaction focused on the write operations).
-  let businessIds = [];
-  try {
-    const businesses = await listBusinessesForUser(userId);
-    businessIds = businesses.map((business) => business.id);
-  } catch (err) {
-    logError("POST /privacy/erase: could not resolve businesses", { userId, err: err.message });
-    throw err;
-  }
-
   // Use a cryptographically random token for the erased email so the erasure
   // record cannot be correlated back to the original user ID.
   const erasedEmail = `erased-${crypto.randomUUID()}@erased.invalid`;
@@ -546,6 +521,9 @@ router.post("/erase", requireMfaIfEnabled, asyncRoute(async (req, res) => {
   try {
     await client.query("BEGIN");
 
+    await client.query("SELECT id FROM users WHERE id=$1 FOR UPDATE", [userId]);
+    const businesses = await client.query("SELECT id FROM businesses WHERE user_id = $1 FOR UPDATE", [userId]);
+    const businessIds = businesses.rows.map(row => row.id);
     // Log the erasure request first (immutable audit record)
     await client.query(
       `INSERT INTO user_action_audit_log
@@ -579,6 +557,8 @@ router.post("/erase", requireMfaIfEnabled, asyncRoute(async (req, res) => {
       [userId]
     );
 
+    await client.query("UPDATE businesses SET contact_full_name = 'Business owner' WHERE id = ANY($1::uuid[])", [businessIds]);
+    await client.query("UPDATE recurring_transactions SET description = 'ERASED', note = NULL, active = false WHERE business_id = ANY($1::uuid[])", [businessIds]);
     // Scrub PII-containing free-text fields from transactions while keeping
     // the financial record (id, amount, date, category, type) intact.
     await client.query(
@@ -614,7 +594,7 @@ router.post("/erase", requireMfaIfEnabled, asyncRoute(async (req, res) => {
 
     return res.json({
       ok: true,
-      message: "Your personal information has been erased. Anonymised financial records are retained for tax compliance."
+      message: "Account credentials and owner contact name cleared. Business profiles, financial records and supporting documents are retained."
     });
   } catch (err) {
     await client.query("ROLLBACK");
@@ -627,9 +607,8 @@ router.post("/erase", requireMfaIfEnabled, asyncRoute(async (req, res) => {
 
 /**
  * POST /api/privacy/delete
- * Deletes all business data across all owned businesses (transactions, receipts,
- * mileage, recurring transactions, accounts, categories, exports) but keeps
- * the user account. Receipt/export files stored on disk are also removed.
+ * Reset accounting data for owned businesses. Profiles and subscriptions
+ * remain in place. File cleanup is queued before commit.
  */
 router.post("/delete", requireMfaIfEnabled, asyncRoute(async (req, res) => {
   const userId = req.user.id;
@@ -662,7 +641,7 @@ router.post("/delete", requireMfaIfEnabled, asyncRoute(async (req, res) => {
     transactionOpen = true;
 
     const businessesResult = await client.query(
-      "SELECT id FROM businesses WHERE user_id = $1",
+      "SELECT id FROM businesses WHERE user_id = $1 FOR UPDATE",
       [userId]
     );
     const businessIds = businessesResult.rows.map((row) => row.id);
@@ -672,30 +651,7 @@ router.post("/delete", requireMfaIfEnabled, asyncRoute(async (req, res) => {
       throw new ApiError(404, "No business found.");
     }
 
-    // Collect file paths before deleting DB rows.
-    const receiptFiles = await client.query(
-      "SELECT storage_path FROM receipts WHERE business_id = ANY($1::uuid[]) AND storage_path IS NOT NULL",
-      [businessIds]
-    );
-    const storagePaths = receiptFiles.rows
-      .map((row) => row.storage_path)
-      .filter((filePath) => isManagedReceiptPath(filePath));
-    const exportFiles = await client.query(
-      `SELECT DISTINCT metadata.file_path
-         FROM exports e
-         LEFT JOIN LATERAL (
-           SELECT MAX(CASE WHEN key = 'file_path' THEN value END) AS file_path
-             FROM export_metadata
-            WHERE export_id = e.id
-         ) metadata ON TRUE
-        WHERE e.business_id = ANY($1::uuid[])
-          AND metadata.file_path IS NOT NULL`,
-      [businessIds]
-    );
-    const exportPaths = exportFiles.rows
-      .map((row) => row.file_path)
-      .filter((filePath) => isManagedExportPath(filePath));
-
+    await require("../services/ledgerMaintenance").queueFiles(client, businessIds);
     // Log the deletion to the audit trail before performing any deletions.
     await client.query(
       `INSERT INTO user_action_audit_log
@@ -724,49 +680,38 @@ router.post("/delete", requireMfaIfEnabled, asyncRoute(async (req, res) => {
     // support_artifacts.transaction_id is ON DELETE SET NULL, but
     // chk_support_artifacts_scope_link forbids NULL when scope_type='transaction'.
     // Delete artifacts before transactions so the FK action never fires.
+    await client.query("DELETE FROM capital_assets WHERE business_id = ANY($1::uuid[])", [businessIds]);
     await client.query("DELETE FROM support_artifacts WHERE business_id = ANY($1::uuid[])", [businessIds]);
     await client.query("DELETE FROM transactions WHERE business_id = ANY($1::uuid[])", [businessIds]);
+    await client.query("DELETE FROM transaction_imports WHERE business_id = ANY($1::uuid[])", [businessIds]);
+    await client.query("DELETE FROM transaction_mapping_rules WHERE business_id = ANY($1::uuid[])", [businessIds]);
+    await client.query("DELETE FROM home_office_worksheets WHERE business_id = ANY($1::uuid[])", [businessIds]);
     await client.query("DELETE FROM receipts WHERE business_id = ANY($1::uuid[])", [businessIds]);
     await client.query("DELETE FROM mileage WHERE business_id = ANY($1::uuid[])", [businessIds]);
     await client.query("DELETE FROM vehicle_costs WHERE business_id = ANY($1::uuid[])", [businessIds]);
     await client.query("DELETE FROM invoices_v1 WHERE business_id = ANY($1::uuid[])", [businessIds]);
     await client.query("DELETE FROM bank_connections WHERE business_id = ANY($1::uuid[])", [businessIds]);
     await client.query("DELETE FROM exports WHERE business_id = ANY($1::uuid[])", [businessIds]);
-    await client.query("DELETE FROM business_subscriptions WHERE business_id = ANY($1::uuid[])", [businessIds]);
+    await client.query("DELETE FROM export_snapshots WHERE business_id = ANY($1::uuid[])", [businessIds]);
     await client.query("DELETE FROM accounts WHERE business_id = ANY($1::uuid[])", [businessIds]);
     await client.query("DELETE FROM categories WHERE business_id = ANY($1::uuid[])", [businessIds]);
 
     await client.query("COMMIT");
     transactionOpen = false;
 
-    // Remove receipt/export files from disk after the DB transaction commits.
-    await Promise.all(
-      [...storagePaths, ...exportPaths].map(async (filePath) => {
-          try {
-            await fs.promises.unlink(filePath);
-          } catch (unlinkErr) {
-            if (unlinkErr.code !== "ENOENT") {
-              logError("POST /privacy/delete: failed to unlink data file", {
-                filePath,
-                err: unlinkErr.message
-              });
-            }
-          }
-        })
-    );
-
+    void require("../services/ledgerMaintenance").drain().catch(err => logError("Cleanup pending", err));
     await sendPrivacyActivityEmail({
       userId,
       email: userEmail,
       kind: "deletion_completed",
       details: [
-        { label: "Businesses deleted", value: String(businessIds.length) },
+        { label: "Business ledgers reset (profiles and subscriptions retained)", value: String(businessIds.length) },
         { label: "Completed on", value: new Date().toISOString().slice(0, 10) }
       ],
       actionPath: "/privacy"
     });
 
-    res.json({ message: "Business data deleted successfully." });
+    res.json({ message: "Ledger data cleared. Business profiles and subscriptions are retained." });
   } catch (err) {
     if (transactionOpen) {
       await client.query("ROLLBACK");

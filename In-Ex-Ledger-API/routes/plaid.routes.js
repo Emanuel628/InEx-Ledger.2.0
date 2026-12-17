@@ -385,7 +385,7 @@ authedRouter.post("/connections/:id/sync", asyncRoute(async (req, res) => {
 
   // Map Plaid account_id -> our accounts.id for inserts.
   const accountMapResult = await pool.query(
-    `SELECT id, external_account_id, currency
+    `SELECT id, external_account_id
        FROM accounts
       WHERE business_id = $1 AND bank_connection_id = $2`,
     [businessId, connectionId]
@@ -427,8 +427,8 @@ authedRouter.post("/connections/:id/sync", asyncRoute(async (req, res) => {
     );
     if (!result.rowCount) {
       result = await pool.query(
-        "SELECT id FROM categories WHERE business_id = $1 AND lower(name) = lower($2) LIMIT 1",
-        [businessId, name]
+        "SELECT id FROM categories WHERE business_id = $1 AND lower(name) = lower($2) AND kind=$3 LIMIT 1",
+        [businessId, name, kind]
       );
     }
     const categoryId = result.rows[0]?.id || null;
@@ -457,7 +457,7 @@ authedRouter.post("/connections/:id/sync", asyncRoute(async (req, res) => {
     }
     const canonical = plaidTransactionToCanonical(raw, {
       accountId: internalAccount.id,
-      defaultCurrency: internalAccount.currency || "USD"
+      defaultCurrency: businessRegion === "CA" ? "CAD" : "USD"
     });
     if (!canonical || !canonical.date) {
       failed += 1;
@@ -522,9 +522,8 @@ authedRouter.post("/connections/:id/sync", asyncRoute(async (req, res) => {
     if (!raw?.transaction_id) continue;
     try {
       const existingTxnResult = await pool.query(
-        `SELECT t.account_id, t.category_guess, a.currency
+        `SELECT t.account_id, t.category_guess, t.currency
            FROM transactions t
-           LEFT JOIN accounts a ON a.id = t.account_id
           WHERE t.business_id = $1
             AND t.external_id = $2
           LIMIT 1`,
@@ -564,7 +563,8 @@ authedRouter.post("/connections/:id/sync", asyncRoute(async (req, res) => {
                 description   = COALESCE($5, description),
                 merchant_name = COALESCE($6, merchant_name),
                 type          = COALESCE($7, type),
-                category_id   = COALESCE($8, category_id),
+                category_id   = CASE WHEN $7 IS DISTINCT FROM type THEN $8::uuid ELSE COALESCE($8::uuid, category_id) END,
+                currency      = $16,
                 category_guess = COALESCE($9, category_guess),
                 category_mapping_reason = COALESCE($10, category_mapping_reason),
                 category_mapping_confidence = COALESCE($11, category_mapping_confidence),
@@ -586,7 +586,7 @@ authedRouter.post("/connections/:id/sync", asyncRoute(async (req, res) => {
           mappingMeta.mappingRuleId,
           businessId,
           raw.transaction_id,
-          canonical.date
+          canonical.date, canonical.currency
         ]
       );
       modifiedApplied += upd.rowCount;

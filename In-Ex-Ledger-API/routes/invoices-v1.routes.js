@@ -144,9 +144,13 @@ function validateInvoicePayload(body) {
   }
 
   const items = Array.isArray(line_items) ? line_items : [];
+  if (!items.length) return { valid: false, message: "At least one invoice line is required." };
+  const rate = Number(body.tax_rate ?? 0);
+  if (!Number.isFinite(rate) || rate < 0 || rate > 1 || Math.abs(rate * 100000 - Math.round(rate * 100000)) > 1e-8)
+    return { valid: false, message: "Tax must be 0–100% with up to three decimal percentage places." };
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    if (!item.description || !String(item.description).trim()) {
+    if (!item || !item.description || !String(item.description).trim()) {
       return { valid: false, message: `Line item ${i + 1}: description is required.` };
     }
     const qty = Number(item.quantity ?? 1);
@@ -172,10 +176,14 @@ function validateInvoicePayload(body) {
     amount: Number((Number(item.quantity ?? 1) * Number(item.unit_price ?? 0)).toFixed(2))
   }));
 
-  const subtotal = normalizedItems.reduce((s, i) => s + i.amount, 0);
-  const taxRate = Number(body.tax_rate ?? 0);
-  const taxAmount = Number((subtotal * Math.min(Math.max(taxRate, 0), 1)).toFixed(2));
-  const total = Number((subtotal + taxAmount).toFixed(2));
+  const cents = normalizedItems.reduce((sum, item) => sum + Math.round(item.amount * 100), 0);
+  if (!Number.isSafeInteger(cents)) return { valid: false, message: "Invalid invoice subtotal." };
+  const units = Math.round(rate * 100000);
+  const taxCents = Number((BigInt(cents) * BigInt(units) + 50000n) / 100000n);
+  const subtotal = cents / 100;
+  const taxRate = units / 100000;
+  const taxAmount = taxCents / 100;
+  const total = (cents + taxCents) / 100;
 
   return {
     valid: true,
@@ -339,6 +347,7 @@ router.put("/:id", asyncRoute(async (req, res) => {
           line_items, subtotal, tax_rate, tax_amount, total_amount, notes } = validation.normalized;
 
   const statusRaw = String(req.body.status || existing.rows[0].status).toLowerCase();
+  if (existing.rows[0].status === "sent" && statusRaw === "draft") throw new ApiError(409, "A sent invoice cannot return to draft.");
   const status = VALID_STATUSES.has(statusRaw) ? statusRaw : existing.rows[0].status;
 
   const result = await pool.query(
@@ -346,7 +355,7 @@ router.put("/:id", asyncRoute(async (req, res) => {
        SET title=$1, customer_name=$2, customer_email=$3, issue_date=$4, due_date=$5, status=$6,
            currency=$7, line_items=$8, subtotal=$9, tax_rate=$10, tax_amount=$11,
            total_amount=$12, notes=$13, updated_at=now()
-       WHERE id=$14 AND business_id=$15 AND deleted_at IS NULL AND status NOT IN ('paid', 'void')
+       WHERE id=$14 AND business_id=$15 AND deleted_at IS NULL AND status NOT IN ('paid', 'void') AND (status <> 'sent' OR $6 <> 'draft')
        RETURNING *`,
     [title, customer_name, customer_email, issue_date, due_date, status, currency,
      JSON.stringify(line_items), subtotal, tax_rate, tax_amount, total_amount, notes,
@@ -369,10 +378,18 @@ router.patch("/:id/status", asyncRoute(async (req, res) => {
   const businessId = await resolveBusinessIdForUser(req.user);
 
   const result = await pool.query(
-    "UPDATE invoices_v1 SET status=$1, updated_at=now() WHERE id=$2 AND business_id=$3 AND deleted_at IS NULL RETURNING *",
+    `UPDATE invoices_v1 SET status=$1, updated_at=now()
+       WHERE id=$2 AND business_id=$3 AND deleted_at IS NULL
+         AND (status=$1 OR status='draft' OR (status='sent' AND $1 IN ('paid','void')))
+         AND ($1 NOT IN ('paid','sent') OR jsonb_array_length(line_items::jsonb)>0)
+       RETURNING *`,
     [newStatus, req.params.id, businessId]
   );
-  if (!result.rowCount) throw new ApiError(404, "Invoice not found.");
+  if (!result.rowCount) {
+    const found = await pool.query("SELECT 1 FROM invoices_v1 WHERE id=$1 AND business_id=$2 AND deleted_at IS NULL", [req.params.id, businessId]);
+    if (!found.rowCount) throw new ApiError(404, "Invoice not found.");
+    throw new ApiError(409, "Invoice cannot transition to that state.");
+  }
 
   res.json(serializeInvoice(result.rows[0]));
 }));
@@ -396,6 +413,7 @@ router.post("/:id/send", invoiceAttachmentsUpload.array("attachments", MAX_INVOI
   if (!existing.rowCount) throw new ApiError(404, "Invoice not found.");
   const invoice = existing.rows[0];
 
+  if (invoice.status === "void" || !invoice.line_items?.length) throw new ApiError(409, "Cannot send an empty or void invoice.");
   const parsedTo = parseEmailList(req.body?.recipient_email || invoice.customer_email || "");
   if (!parsedTo.ok) {
     throw new ApiError(400, `Invalid recipient email: ${parsedTo.invalid}`);

@@ -156,7 +156,7 @@ async function getTaxLineSummaryForYear(pool, { businessId, year, region, fiscal
         )::numeric AS total_amount,
         COUNT(DISTINCT t.id) FILTER (WHERE r.transaction_id IS NOT NULL)::int AS receipt_count
        FROM categories c
-       LEFT JOIN transactions t ON t.category_id = c.id
+       LEFT JOIN transactions t ON t.category_id = c.id AND t.type = c.kind
                               AND t.business_id = c.business_id
                               AND t.deleted_at IS NULL
                               AND (t.is_void = false OR t.is_void IS NULL)
