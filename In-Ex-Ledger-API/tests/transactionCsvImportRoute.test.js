@@ -54,7 +54,7 @@ function loadTransactionsRouterWithState() {
     async query(sql, params) {
       state.clientQueries.push({ sql, params });
 
-      if (/^BEGIN$/i.test(sql) || /^COMMIT$/i.test(sql)) {
+      if (/^(BEGIN|COMMIT|(RELEASE |ROLLBACK TO )?SAVEPOINT csv_row)$/i.test(sql)) {
         return { rows: [], rowCount: 0 };
       }
 
@@ -75,7 +75,7 @@ function loadTransactionsRouterWithState() {
 
       if (/INSERT INTO transactions/i.test(sql)) {
         if (String(params[7] || "").includes("FORCE_INSERT_FAIL")) {
-          throw new Error("simulated insert failure");
+          throw Object.assign(new Error("simulated insert failure"), { code: "23514" });
         }
         state.insertedTransactions.push({
           id: params[0],

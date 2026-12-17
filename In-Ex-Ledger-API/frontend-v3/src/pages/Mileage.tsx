@@ -74,7 +74,7 @@ function Mileage(props: PageProps) {
     setDataError('')
     try {
       const [pageData, lockState] = await Promise.all([
-        loadMileagePageData(),
+        loadMileagePageData(usesKilometers),
         loadAccountingLock().catch(() => null),
       ])
       setMileageEntries(pageData.entries)
@@ -91,7 +91,7 @@ function Mileage(props: PageProps) {
 
   useEffect(() => {
     void refreshPageData()
-  }, [])
+  }, [usesKilometers])
 
   useEffect(() => {
     setCurrentPage(1)
@@ -144,7 +144,7 @@ function Mileage(props: PageProps) {
   }
 
   function handleSave(draft: MileageDraft) {
-    return saveMileageDraft(draft, editingEntry)
+    return saveMileageDraft(draft, editingEntry, usesKilometers)
       .then(() => {
         closeDrawer()
         return refreshPageData()
@@ -252,7 +252,7 @@ function Mileage(props: PageProps) {
               ))}
             </div>
 
-            <QuickEntryForm entryMode={entryMode} unitLabel={unitLabel} onSave={(draft) => saveMileageDraft(draft, null).then(refreshPageData)} />
+            <QuickEntryForm entryMode={entryMode} unitLabel={unitLabel} onSave={(draft) => saveMileageDraft(draft, null, usesKilometers).then(refreshPageData)} />
           </article>
 
           <article className="export-card mileage-planning-card">

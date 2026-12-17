@@ -123,7 +123,7 @@ function loadTransactionsRouter(options = {}) {
                 ]
               };
             }
-            if (/SELECT id, date, type, category_id, import_source/i.test(sql)) {
+            if (/SELECT id, date, type, amount, exchange_rate, converted_amount, category_id, import_source/i.test(sql)) {
               return {
                 rowCount: 1,
                 rows: [{
@@ -144,6 +144,7 @@ function loadTransactionsRouter(options = {}) {
                 rows: [{ id: TEST_TRANSACTION_ID, date: "2026-05-01" }]
               };
             }
+            if (/SELECT kind FROM categories/i.test(sql)) return { rows: [{kind:"income"}], rowCount: 1 };
             if (/SELECT id FROM accounts/i.test(sql)) {
               return { rowCount: 1, rows: [{ id: TEST_ACCOUNT_ID }] };
             }

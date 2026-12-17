@@ -85,10 +85,23 @@ function loadBillingRouter(options = {}) {
     if (requestName === "../db.js" || /db\.js$/.test(requestName)) {
       return {
         pool: {
+          async connect() { return { query: this.query.bind(this), release() {} }; },
           async query(sql, params = []) {
+            if (/SELECT 1 FROM stripe_webhook_events/.test(sql)) return { rowCount: 1 };
+            if (/INSERT INTO billing_notices/.test(sql)) {
+              state.notice = { event_id: params[0], kind: params[1], payload: params[3] };
+              return { rowCount: 1 };
+            }
+            if (/UPDATE billing_notices/.test(sql)) return { rows: state.notice ? [state.notice] : [] };
             // stripe_webhook_events INSERT
             if (/INSERT INTO stripe_webhook_events/i.test(sql)) {
               return { rowCount: state.reserveResult ? 1 : 0 };
+            }
+            if (/SELECT lease_id FROM stripe_webhook_events/i.test(sql)) {
+              return { rows: [{ lease_id: options.busy ? "other" : null }] };
+            }
+            if (/UPDATE stripe_webhook_events/i.test(sql)) {
+              return { rowCount: 1 };
             }
             if (/DELETE FROM stripe_webhook_events/i.test(sql)) {
               state.releaseCalls.push({ sql, params });
@@ -389,6 +402,18 @@ test("webhook: subscription.updated with cancel_at_period_end syncs state (user 
 
 // ── idempotency ───────────────────────────────────────────────────────────────
 
+test("webhook: in-flight deliveries are retried rather than acknowledged", async () => {
+  const fixture = loadBillingRouter({ reserveResult: false, busy: true });
+  try {
+    const { event } = buildWebhookEvent("customer.subscription.deleted", {});
+    const response = await sendWebhook(fixture.app, event);
+    assert.equal(response.status, 503);
+    assert.equal(fixture.state.freePlanCalls.length, 0);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
 test("webhook: duplicate events are skipped (idempotency)", async () => {
   const fixture = loadBillingRouter({ reserveResult: false });
 
@@ -541,7 +566,7 @@ test("webhook: invoice.payment_failed sends an email that directs the user to up
     assert.equal(fixture.state.emailSends[0].to, "owner@example.com");
     assert.equal(fixture.state.emailSends[0].from, "InEx Ledger <noreply@inexledger.com>");
     assert.equal(fixture.state.emailDeliveryReservations.length, 1);
-    assert.match(fixture.state.emailDeliveryReservations[0].params[0], /^billing-lifecycle:biz_test_lookup:/);
+    assert.match(fixture.state.emailDeliveryReservations[0].params[0], /^webhook:biz_test_lookup:/);
     assert.equal(fixture.state.emailDeliveryReservations[0].params[1], "billing.lifecycle");
     assert.equal(fixture.state.emailDeliveryUpdates.length, 1);
     assert.match(fixture.state.emailDeliveryUpdates[0].sql, /SET status = 'sent'/i);

@@ -192,7 +192,7 @@ function buildCategorySummary(rows) {
     current.transactionCount += 1;
     current.amount += row.rawType === "income" ? row.amount : row.potentialDeductibleAmount;
     current.receiptCount += row.receiptCount;
-    if (row.rawType === "expense" && !row.receiptAttached) current.missingReceiptCount += 1;
+    if (row.rawType === "expense" && row.receiptStatus !== "not_required" && !row.receiptAttached) current.missingReceiptCount += 1;
     row.reviewFlags.forEach((flag) => current.reviewFlags.add(flag));
     buckets.set(key, current);
   }

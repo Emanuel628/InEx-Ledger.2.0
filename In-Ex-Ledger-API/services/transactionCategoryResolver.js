@@ -1,5 +1,6 @@
 "use strict";
 
+const { ApiError } = require("../utils/apiError");
 const crypto = require("crypto");
 const { pool } = require("../db.js");
 const { isUuid } = require("../api/utils/v2HttpValidators.js");
@@ -83,20 +84,28 @@ async function resolveCategoryId(businessId, categoryRef, fallbackKind) {
   }
 
   if (isUuid(raw)) {
+    const match = await pool.query(
+      "SELECT kind FROM categories WHERE business_id=$1 AND id=$2", [businessId, raw]
+    );
+    if (!match.rowCount || (fallbackKind && match.rows[0].kind !== fallbackKind)) {
+      throw new ApiError(400, "Choose a category matching the transaction type.");
+    }
     return raw;
   }
 
   const kind = deriveCategoryKindFromSlug(raw) || fallbackKind || "expense";
+  if (fallbackKind && kind !== fallbackKind) throw new ApiError(400, "Category type mismatch.");
   const name = deriveCategoryNameFromSlug(raw);
   const region = await resolveBusinessRegionCode(pool, businessId);
   const template = resolveCanonicalCategoryTemplate(name, kind, region);
 
   const existing = await pool.query(
-    "SELECT id FROM categories WHERE business_id = $1 AND lower(name) = lower($2) LIMIT 1",
+    "SELECT id, kind FROM categories WHERE business_id = $1 AND lower(name) = lower($2) LIMIT 1",
     [businessId, name],
   );
 
   if (existing.rowCount) {
+    if (existing.rows[0].kind !== kind) throw new ApiError(400, "Category type mismatch.");
     await ensureCategoryTemplateFields(
       pool,
       businessId,
@@ -127,10 +136,11 @@ async function resolveCategoryId(businessId, categoryRef, fallbackKind) {
   }
 
   const existingAfterInsert = await pool.query(
-    "SELECT id FROM categories WHERE business_id = $1 AND lower(name) = lower($2) LIMIT 1",
+    "SELECT id, kind FROM categories WHERE business_id = $1 AND lower(name) = lower($2) LIMIT 1",
     [businessId, name],
   );
   if (existingAfterInsert.rowCount) {
+    if (existingAfterInsert.rows[0].kind !== kind) throw new ApiError(400, "Category type mismatch.");
     await ensureCategoryTemplateFields(
       pool,
       businessId,

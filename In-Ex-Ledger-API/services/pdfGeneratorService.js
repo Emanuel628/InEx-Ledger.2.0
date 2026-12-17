@@ -576,7 +576,8 @@ function buildTransactionStatus(txn, category, context = {}) {
   const hasReceipt = Boolean(txn?.receipt_id || txn?.receiptId || context.receiptTxIds?.has(txn?.id));
   const importedIncome = /^imported income/i.test(normalizeExportCategoryName(category));
   const importedExpense = /^imported expense/i.test(normalizeExportCategoryName(category));
-  const missingCategoryId = !(txn?.category_id || txn?.categoryId);
+  const missingCategoryId = !(txn?.category_id || txn?.categoryId) ||
+    Boolean(category?.kind && txn?.type && category.kind !== txn.type);
   const mappedImportedCategory = (importedIncome || importedExpense) && Boolean(taxLineDisplay);
   const duplicate = context.duplicateKeys?.get(normalizeDuplicateKey(txn)) > 1;
   const personalUsePct = Number(txn?.personal_use_pct ?? txn?.personalUsePct) || 0;
@@ -622,7 +623,7 @@ function buildTransactionStatus(txn, category, context = {}) {
     && !(categorySlug === "phone_internet" && personalUsePct > 0);
   const needsHomeOfficeSupport = categorySlug === "home_office" && !hasHomeOfficeWorksheet;
   const needsCapitalAssetReview = categorySlug === "equipment_capital_asset" && !hasCapitalAssetSupport;
-  const needsReceipt = isExpense && !hasReceipt && !hasSupportReceipt && !["needs_category"].includes(categorySlug);
+  const needsReceipt = isExpense && (txn.receipt_status || txn.receiptStatus) !== "not_required" && !hasReceipt && !hasSupportReceipt && !["needs_category"].includes(categorySlug);
   const incomeNeedsReview = isIncome && (importedIncome || nature === "unknown_needs_review");
   const hasFinalConfirmationSupport = (() => {
     if (context.vehicleClaim) return true;
@@ -754,8 +755,11 @@ function summarizeExportTransactions(transactions, categories, options = {}) {
   const included = [];
   const excluded = [];
 
-  for (const txn of transactions || []) {
-    const category = categoryMap[txn?.category_id || txn?.categoryId] || txn?.__category || null;
+  for (const source of transactions || []) {
+    const mapped = categoryMap[source?.category_id || source?.categoryId] || source?.__category || null;
+    const mismatch = mapped?.kind && source.type && mapped.kind !== source.type;
+    const txn = mismatch ? { ...source, category_id: null, categoryId: null, __category: null } : source;
+    const category = mismatch ? null : mapped;
     const exclusionReason = classifyExcludedTransaction(txn, category, options.region);
     const vehicleClaim = vehicleClaimMap.get(txn.id) || null;
     const capitalAsset = capitalAssetTxMap.get(txn.id) || null;
@@ -820,7 +824,7 @@ function transactionHasReceiptSupport(txn, supportArtifactMap) {
 }
 
 function computeReceiptCoverage(transactions, receipts, supportArtifactMap) {
-  const expenseTxIds = new Set((transactions || []).filter((t) => String(t.type || "").toLowerCase() === "expense").map((t) => t.id));
+  const expenseTxIds = new Set((transactions || []).filter((t) => String(t.type || "").toLowerCase() === "expense" && (t.receipt_status || t.receiptStatus) !== "not_required").map((t) => t.id));
   const withReceipt = new Set();
   for (const receipt of receipts || []) {
     const txId = receipt?.transaction_id || receipt?.transactionId;

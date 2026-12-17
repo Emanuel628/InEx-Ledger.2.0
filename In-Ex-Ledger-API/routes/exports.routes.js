@@ -147,6 +147,22 @@ async function fetchUserDisplayName(userId) {
 // Defaults reproduce /generate's (and /dataset's, and /history/:id/csv's)
 // existing behavior unchanged.
 async function fetchExportSourceRows(businessId, startDate, endDate, options = {}) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    const version = await client.query("SELECT revision FROM ledger_revisions WHERE business_id=$1", [businessId]);
+    const data = await readExportRows(client, businessId, startDate, endDate, options);
+    await client.query("COMMIT");
+    return { ...data, revision: version.rows[0]?.revision || "0" };
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function readExportRows(client, businessId, startDate, endDate, options) {
   const {
     includeExtendedTransactionFields = true,
     includeReviewerJoins = true,
@@ -202,7 +218,7 @@ async function fetchExportSourceRows(businessId, startDate, endDate, options = {
          ORDER BY entry_date ASC, created_at ASC`;
 
   const queries = {
-    tx: pool.query(
+    tx: client.query(
       `SELECT ${transactionColumns}
          FROM transactions
          WHERE business_id = $1
@@ -213,61 +229,64 @@ async function fetchExportSourceRows(businessId, startDate, endDate, options = {
          ORDER BY date ASC, created_at ASC`,
       [businessId, startDate, endDate],
     ),
-    accounts: pool.query(
+    accounts: client.query(
       `SELECT id, name, type FROM accounts WHERE business_id = $1`,
       [businessId],
     ),
-    categories: pool.query(
+    categories: client.query(
       `SELECT id, name, kind, tax_map_us, tax_map_ca FROM categories WHERE business_id = $1`,
       [businessId],
     ),
-    receipts: pool.query(
+    receipts: client.query(
       `SELECT r.id, r.transaction_id, r.filename
          FROM receipts r
          JOIN transactions t ON t.id = r.transaction_id
          WHERE r.business_id = $1 AND t.date >= $2 AND t.date <= $3 AND t.deleted_at IS NULL`,
       [businessId, startDate, endDate],
     ),
-    mileage: pool.query(
+    mileage: client.query(
       `SELECT id, trip_date, purpose, destination, miles, km, odometer_start, odometer_end
          FROM mileage WHERE business_id = $1 AND trip_date >= $2 AND trip_date <= $3
          ORDER BY trip_date ASC`,
       [businessId, startDate, endDate],
     ),
-    business: pool.query(
+    business: client.query(
       `SELECT ${businessColumns}
            FROM businesses WHERE id = $1`,
       [businessId],
     ),
     // Phase 2: vehicle claim details — join transactions to attach date + description for PDF rendering
-    vehicleClaims: pool.query(
-      `SELECT ved.*, t.date AS transaction_date, t.description AS description
+    vehicleClaims: client.query(
+      `SELECT ved.*,
+              CASE WHEN ved.claim_method='actual' THEN round(coalesce(nullif(t.converted_amount,0),t.amount)*ved.business_use_pct/100,2)
+                ELSE ved.calculated_deduction END AS calculated_deduction, t.date AS transaction_date, t.description AS description
          FROM vehicle_expense_details ved
          JOIN transactions t ON t.id = ved.transaction_id
-         WHERE ved.business_id = $1
+         WHERE ved.business_id = $1 AND t.business_id=ved.business_id AND t.type='expense'
+            AND NOT coalesce(t.is_void,false) AND ved.tax_year=extract(year FROM t.date)
            AND t.date >= $2 AND t.date <= $3
            AND t.deleted_at IS NULL`,
       [businessId, startDate, endDate],
     ),
     // Phase 2: capital assets for the tax year derived from endDate
-    capitalAssets: pool.query(
+    capitalAssets: client.query(
       `SELECT * FROM capital_assets
          WHERE business_id = $1 AND tax_year = $2 AND is_disposed = FALSE
          ORDER BY purchase_date ASC, name ASC`,
       [businessId, taxYear],
     ),
-    supportArtifacts: pool.query(
+    supportArtifacts: client.query(
       `SELECT id, transaction_id, artifact_type, filename, mime_type, storage_path, review_status, notes, uploaded_at
            FROM support_artifacts
           WHERE business_id = $1
             AND transaction_id IS NOT NULL`,
       [businessId],
     ),
-    reviewStates: pool.query(reviewStateQuery, [businessId]),
+    reviewStates: client.query(reviewStateQuery, [businessId]),
   };
 
   if (!tolerateMissingVehicleCosts) {
-    queries.vehicleCosts = pool.query(vehicleCostsQuery, [
+    queries.vehicleCosts = client.query(vehicleCostsQuery, [
       businessId,
       startDate,
       endDate,
@@ -296,7 +315,7 @@ async function fetchExportSourceRows(businessId, startDate, endDate, options = {
   let vehicleCostResult = resolved.vehicleCosts;
   if (tolerateMissingVehicleCosts) {
     try {
-      vehicleCostResult = await pool.query(vehicleCostsQuery, [
+      vehicleCostResult = await client.query(vehicleCostsQuery, [
         businessId,
         startDate,
         endDate,
@@ -326,7 +345,12 @@ async function fetchExportSourceRows(businessId, startDate, endDate, options = {
       }
     }
     const { description_encrypted, ...rest } = row;
-    return { ...rest, description: resolvedDescription };
+    return {
+      ...rest,
+      source_amount: row.source_amount ?? (Number(row.converted_amount) ? row.amount : null),
+      amount: Number(row.converted_amount) || row.amount,
+      description: resolvedDescription
+    };
   });
 
   // Build compliance maps keyed by transaction_id for O(1) lookup in the PDF engine
@@ -462,6 +486,7 @@ async function computeComplianceSchedules({
 }
 
 async function storeCompletedExport({
+  snapshot,
   businessId,
   userId,
   exportType = "pdf",
@@ -519,24 +544,22 @@ async function storeCompletedExport({
       );
     }
 
+    if (snapshot) {
+      await client.query("INSERT INTO ledger_revisions(business_id) VALUES($1) ON CONFLICT DO NOTHING", [businessId]);
+      const locked = await client.query("SELECT revision FROM ledger_revisions WHERE business_id=$1 FOR UPDATE", [businessId]);
+      if (String(locked.rows[0].revision) !== String(snapshot.revision)) {
+        throw new ApiError(409, "The ledger changed during generation. Refresh and export again.");
+      }
+      await createExportSnapshot({ ...snapshot, exportId, executor: client });
+    }
     await client.query("COMMIT");
     return exportId;
   } catch (error) {
     await client.query("ROLLBACK");
+    if (filePath) await cleanupExportFile(filePath);
     throw error;
   } finally {
     client.release();
-  }
-}
-
-async function persistSnapshotBestEffort(snapshotInput) {
-  try {
-    await createExportSnapshot(snapshotInput);
-  } catch (error) {
-    logError("Export snapshot persistence skipped", {
-      err: error.message,
-      exportId: snapshotInput?.exportId || null,
-    });
   }
 }
 
@@ -649,6 +672,10 @@ router.get(
       receipts: sourceRows.receipts,
       supportArtifactMap: sourceRows.supportArtifactMap,
       reviewStateRows: sourceRows.reviewStateRows,
+      mileage: sourceRows.mileage,
+      vehicleCosts: sourceRows.vehicleCosts,
+      vehicleClaimMap: sourceRows.vehicleClaimMap,
+      capitalAssetTxMap: sourceRows.capitalAssetTxMap,
       business,
       region,
       province: business.province || "",
@@ -953,20 +980,20 @@ router.post("/generate", exportGrantLimiter, asyncRoute(async (req, res) => {
         filename,
         notes: "CSV generated via grant",
         fullVersionAvailable: false,
-      });
-      await persistSnapshotBestEffort({
-        exportId,
-        businessId,
-        userId: user.id,
-        exportMode: finalization.resolvedMode,
-        exportFormat: "csv",
-        jurisdiction,
-        startDate: grantStartDate,
-        endDate: grantEndDate,
-        datasetHash,
-        certifiedByUser,
-        includedTransactionIds: dataset.rows.map((row) => row.id),
-        includedArtifactIds: collectExportArtifactIds(sourceRows),
+        snapshot: {
+          revision: sourceRows.revision,
+          businessId,
+          userId: user.id,
+          exportMode: finalization.resolvedMode,
+          exportFormat: "csv",
+          jurisdiction,
+          startDate: grantStartDate,
+          endDate: grantEndDate,
+          datasetHash,
+          certifiedByUser,
+          includedTransactionIds: dataset.rows.map((row) => row.id),
+          includedArtifactIds: collectExportArtifactIds(sourceRows),
+        },
       });
       logInfo("CSV export generated via grant", {
         userId: user.id,
@@ -1030,20 +1057,20 @@ router.post("/generate", exportGrantLimiter, asyncRoute(async (req, res) => {
       pageCount: pdfPageCount,
       notes: "Generated via grant",
       fullVersionAvailable: false,
-    });
-    await persistSnapshotBestEffort({
-      exportId,
-      businessId,
-      userId: user.id,
-      exportMode: finalization.resolvedMode,
-      exportFormat: "pdf",
-      jurisdiction,
-      startDate: grantStartDate,
-      endDate: grantEndDate,
-      datasetHash,
-      certifiedByUser,
-      includedTransactionIds: dataset.rows.map((row) => row.id),
-      includedArtifactIds: collectExportArtifactIds(sourceRows),
+      snapshot: {
+        revision: sourceRows.revision,
+        businessId,
+        userId: user.id,
+        exportMode: finalization.resolvedMode,
+        exportFormat: "pdf",
+        jurisdiction,
+        startDate: grantStartDate,
+        endDate: grantEndDate,
+        datasetHash,
+        certifiedByUser,
+        includedTransactionIds: dataset.rows.map((row) => row.id),
+        includedArtifactIds: collectExportArtifactIds(sourceRows),
+      },
     });
     logInfo("Secure export PDF generated via grant", {
       userId: user.id,
@@ -1275,7 +1302,7 @@ router.get(
       filename: row.filename || null,
       exportType: row.export_type || "pdf",
       exportMode: row.export_mode || "workpaper",
-      status: row.snapshot_status || "current",
+      status: row.snapshot_status || "unknown",
       generatedAt: row.created_at || row.snapshot_created_at || null,
       invalidatedAt: row.invalidated_at || null,
       dateRange: {
@@ -1522,22 +1549,7 @@ router.post("/secure-export", secureExportLimiter, asyncRoute(async (req, res) =
       throw new ApiError(400, "certifiedByUser must be acknowledged to include Tax ID in the export.");
     }
 
-    // Historically /secure-export re-implemented the entire ~10-table
-    // dataset fetch + map-building inline instead of calling
-    // fetchExportSourceRows() (shared with /generate). The options below
-    // reproduce that pre-existing (narrower) query shape exactly -- see the
-    // comment above fetchExportSourceRows() for what each flag preserves.
-    const sourceRows = await fetchExportSourceRows(
-      businessId,
-      dateRange.startDate,
-      dateRange.endDate,
-      {
-        includeExtendedTransactionFields: false,
-        includeReviewerJoins: false,
-        includeBusinessId: false,
-        tolerateMissingVehicleCosts: true,
-      },
-    );
+    const sourceRows = await fetchExportSourceRows(businessId, dateRange.startDate, dateRange.endDate);
     const taxYear = sourceRows.taxYear;
     const business = sourceRows.business || {};
     const region = String(business.region || "us").toLowerCase();
@@ -1673,20 +1685,20 @@ router.post("/secure-export", secureExportLimiter, asyncRoute(async (req, res) =
       pageCount: pdfPageCount,
       notes: "Generated via secure export",
       fullVersionAvailable: false,
-    });
-    await persistSnapshotBestEffort({
-      exportId,
-      businessId,
-      userId: user.id,
-      exportMode: finalization.resolvedMode,
-      exportFormat: "pdf",
-      jurisdiction,
-      startDate: dateRange.startDate,
-      endDate: dateRange.endDate,
-      datasetHash,
-      certifiedByUser,
-      includedTransactionIds: dataset.rows.map((row) => row.id),
-      includedArtifactIds: collectExportArtifactIds(sourceRows),
+      snapshot: {
+        revision: sourceRows.revision,
+        businessId,
+        userId: user.id,
+        exportMode: finalization.resolvedMode,
+        exportFormat: "pdf",
+        jurisdiction,
+        startDate: dateRange.startDate,
+        endDate: dateRange.endDate,
+        datasetHash,
+        certifiedByUser,
+        includedTransactionIds: dataset.rows.map((row) => row.id),
+        includedArtifactIds: collectExportArtifactIds(sourceRows),
+      },
     });
     logInfo("Secure export PDF generated", {
       userId: user.id,

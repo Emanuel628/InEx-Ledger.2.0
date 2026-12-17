@@ -137,7 +137,7 @@ async function incrementReceiptUsage(db, businessId, count = 1, now = new Date()
  * checks and by the usage-limit email evaluator.
  */
 async function getUsageSummary(db, businessId, { now = new Date(), subscription = null } = {}) {
-  const effectiveSubscription = subscription || await getSubscriptionSnapshotForBusiness(businessId);
+  const effectiveSubscription = subscription || await getSubscriptionSnapshotForBusiness(businessId, db);
   const enforced = isBasicTier(effectiveSubscription);
 
   const period = await getOrCreateCurrentPeriod(db, businessId, now);
@@ -166,7 +166,7 @@ async function getUsageSummary(db, businessId, { now = new Date(), subscription 
  * (transactions + recurring) that expect { enforced, limit, used, remaining }.
  */
 async function getBasicPlanAllowanceState(db, businessId, { now = new Date(), subscription = null } = {}) {
-  const effectiveSubscription = subscription || await getSubscriptionSnapshotForBusiness(businessId);
+  const effectiveSubscription = subscription || await getSubscriptionSnapshotForBusiness(businessId, db);
   const enforced = isBasicTier(effectiveSubscription);
   const used = enforced ? await countCanonicalTransactionsCreatedThisMonth(db, businessId, now) : 0;
   const remaining = enforced
@@ -218,7 +218,7 @@ async function assertCanCreateTransactions(db, businessId, count = 1, options = 
  */
 async function assertCanUploadReceipts(db, businessId, count = 1, options = {}) {
   const requested = Math.max(Number.parseInt(count, 10) || 0, 0);
-  const effectiveSubscription = options.subscription || await getSubscriptionSnapshotForBusiness(businessId);
+  const effectiveSubscription = options.subscription || await getSubscriptionSnapshotForBusiness(businessId, db);
   const enforced = isBasicTier(effectiveSubscription);
   const limit = BASIC_MONTHLY_RECEIPT_LIMIT;
 
@@ -255,7 +255,7 @@ async function assertCanUploadReceipts(db, businessId, count = 1, options = {}) 
  */
 async function assertCanImportCsvRows(db, businessId, validRowCount, options = {}) {
   const requested = Math.max(Number.parseInt(validRowCount, 10) || 0, 0);
-  const effectiveSubscription = options.subscription || await getSubscriptionSnapshotForBusiness(businessId);
+  const effectiveSubscription = options.subscription || await getSubscriptionSnapshotForBusiness(businessId, db);
   const enforced = isBasicTier(effectiveSubscription);
   const now = options.now || new Date();
 

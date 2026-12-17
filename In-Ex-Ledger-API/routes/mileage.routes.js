@@ -135,7 +135,7 @@ router.get("/", asyncRoute(async (req, res) => {
               odometer_start, odometer_end, created_at
        FROM mileage
        WHERE business_id = $1
-       ORDER BY ${dateOrderBy} DESC, created_at DESC
+       ORDER BY ${dateOrderBy} DESC, created_at DESC, id DESC
        LIMIT $2 OFFSET $3`,
     [businessId, limit, offset]
   );
@@ -215,7 +215,7 @@ router.get("/costs", asyncRoute(async (req, res) => {
     `SELECT id, business_id, entry_type, entry_date, title, vendor, amount, notes, created_at
          FROM vehicle_costs
          ${whereSql}
-        ORDER BY entry_date DESC, created_at DESC
+        ORDER BY entry_date DESC, created_at DESC, id DESC
         LIMIT $${values.length - 1} OFFSET $${values.length}`,
     values
   );
@@ -323,13 +323,16 @@ router.post("/", asyncRoute(async (req, res) => {
   const hasOdometerRange =
     parsedOdometerStart.value !== null && parsedOdometerEnd.value !== null;
 
-  if (!hasDistance && !hasOdometerRange) {
-    throw new ApiError(400, "Provide miles, kilometers, or both odometer values.");
-  }
-
-  if (hasOdometerRange && parsedOdometerEnd.value < parsedOdometerStart.value) {
-    throw new ApiError(400, "odometer_end must be greater than or equal to odometer_start.");
-  }
+  if ((parsedOdometerStart.value === null) !== (parsedOdometerEnd.value === null))
+    throw new ApiError(400, "Both odometer readings are required.");
+  if (hasOdometerRange) {
+    const distance = parsedOdometerEnd.value - parsedOdometerStart.value;
+    const unit = req.body.odometer_unit || (parsedKm.value !== null && parsedMiles.value === null ? "km" : "mi");
+    if (distance <= 0 || !["mi","km"].includes(unit)) throw new ApiError(400, "odometer_end must be greater than odometer_start. Choose mi or km.");
+    if (hasDistance && Math.abs(normalizedDistances[unit === "km" ? "km" : "miles"] - distance) > 0.02)
+      throw new ApiError(400, "Odometer readings disagree with trip distance.");
+    if (!hasDistance) normalizedDistances = normalizeMileageDistances(unit === "mi" ? distance : null, unit === "km" ? distance : null);
+  } else if (!hasDistance) throw new ApiError(400, "Provide miles, kilometers, or both odometer values.");
 
   try {
     const businessId = await resolveBusinessIdForUser(req.user);
@@ -398,6 +401,8 @@ async function getMileageColumnMode() {
 }
 
 function normalizeMileageDistances(miles, km) {
+  if (miles !== null && km !== null && Math.abs(miles * MILES_TO_KM - km) > 0.02)
+    return { error: "Miles and kilometers disagree." };
   if (miles === null && km === null) {
     return {
       error: "Provide miles, kilometers, or both odometer values."
@@ -584,22 +589,28 @@ router.put("/:id", asyncRoute(async (req, res) => {
     throw new ApiError(400, parsedOdometerEnd.error);
   }
 
-  // Validate odometer range only when both are being supplied in this request
-  if (
-    parsedOdometerStart.value !== undefined &&
-    parsedOdometerEnd.value !== undefined &&
-    parsedOdometerEnd.value < parsedOdometerStart.value
-  ) {
-    throw new ApiError(400, "odometer_end must be greater than or equal to odometer_start.");
-  }
-
-  // Recalculate the complementary distance unit when one side is explicitly provided
-  let normalizedMiles = parsedMiles.value;
-  let normalizedKm = parsedKm.value;
-  if (normalizedMiles !== undefined && normalizedKm === undefined) {
-    normalizedKm = normalizedMiles !== null ? Number((normalizedMiles * MILES_TO_KM).toFixed(2)) : null;
-  } else if (normalizedKm !== undefined && normalizedMiles === undefined) {
-    normalizedMiles = normalizedKm !== null ? Number((normalizedKm / MILES_TO_KM).toFixed(2)) : null;
+  let normalizedMiles;
+  let normalizedKm;
+  if (miles !== undefined || km !== undefined || odometer_start !== undefined || odometer_end !== undefined) {
+    const start = parsedOdometerStart.value;
+    const end = parsedOdometerEnd.value;
+    if ((start == null) !== (end == null) || (start != null && end <= start))
+      throw new ApiError(400, "odometer_end must be greater than odometer_start.");
+    const unit = req.body.odometer_unit || (parsedKm.value != null && parsedMiles.value == null ? "km" : "mi");
+    if (!["mi","km"].includes(unit)) throw new ApiError(400, "Choose mi or km.");
+    let mi = parsedMiles.value ?? null;
+    let metric = parsedKm.value ?? null;
+    if (mi == null && metric == null && start != null) {
+      if (unit === "km") metric = end - start;
+      else mi = end - start;
+    }
+    const distance = normalizeMileageDistances(mi, metric);
+    if (distance.error || !(distance.miles > 0 || distance.km > 0))
+      throw new ApiError(400, distance.error || "Provide a positive distance.");
+    if (start != null && Math.abs(distance[unit === "km" ? "km" : "miles"] - (end-start)) > 0.02)
+      throw new ApiError(400, "Odometer readings disagree with trip distance.");
+    normalizedMiles = distance.miles;
+    normalizedKm = distance.km;
   }
 
   // Reject immediately if no recognized field was provided

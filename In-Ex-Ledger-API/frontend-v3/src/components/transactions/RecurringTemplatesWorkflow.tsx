@@ -112,10 +112,10 @@ function RecurringTemplatesPanel({
             </small>
           </div>
           <div className="recurring-template-actions">
-            <span className={`status-pill ${template.active ? 'status-cleared' : 'status-draft'}`}>{template.active ? 'Active' : 'Paused'}</span>
+            <span className={`status-pill ${template.active ? 'status-cleared' : 'status-draft'}`}>{template.needsConfirmation ? 'Review dates and save to enable' : template.active ? 'Active' : 'Paused'}</span>
             <button className="secondary-button" type="button" onClick={() => onEdit(template)}>Edit</button>
-            <button className="secondary-button" type="button" onClick={() => onRun(template)}>Post next</button>
-            <button className="secondary-button" type="button" onClick={() => onToggle(template)}>{template.active ? 'Pause' : 'Resume'}</button>
+            <button className="secondary-button" type="button" disabled={template.needsConfirmation} onClick={() => onRun(template)}>Post next</button>
+            <button className="secondary-button" type="button" disabled={template.needsConfirmation} onClick={() => onToggle(template)}>{template.active ? 'Pause' : 'Resume'}</button>
             <button className="secondary-button danger-button" type="button" onClick={() => onDelete(template)}>Delete</button>
           </div>
         </article>
@@ -145,7 +145,7 @@ function RecurringTemplateModal({
   const isIncome = draft.kind === 'Income'
 
   function updateDraft<K extends keyof RecurringTemplateDraft>(key: K, value: RecurringTemplateDraft[K]) {
-    setDraft((current) => ({ ...current, [key]: value }))
+    setDraft((current) => ({ ...current, confirmBackfill: false, [key]: value }))
     setError('')
   }
 
@@ -234,6 +234,12 @@ function RecurringTemplateModal({
             </label>
           </div>
           <textarea value={draft.note} placeholder="Internal note" onChange={(event) => updateDraft('note', event.target.value)} />
+          {!template && draft.active && draft.startDate && draft.startDate < new Date().toISOString().slice(0, 10) && (
+            <label className="checkbox-row">
+              <input type="checkbox" checked={draft.confirmBackfill === true} onChange={(event) => updateDraft('confirmBackfill', event.target.checked)} />
+              Post all past occurrences from the start date through today, skipping locked dates.
+            </label>
+          )}
           <label className="checkbox-row">
             <input type="checkbox" checked={draft.clearedDefault} onChange={(event) => updateDraft('clearedDefault', event.target.checked)} />
             Mark generated entries cleared by default

@@ -20,15 +20,13 @@ const CRA_MILEAGE_RATES = {
 function getIrsRate(taxYear) {
   const year = Number(taxYear);
   if (IRS_MILEAGE_RATES[year] != null) return IRS_MILEAGE_RATES[year];
-  const years = Object.keys(IRS_MILEAGE_RATES).map(Number).sort((a, b) => b - a);
-  return IRS_MILEAGE_RATES[years[0]];
+  throw new (require("../utils/apiError").ApiError)(400, "No mileage rate available for the requested year.");
 }
 
 function getCraRate(taxYear) {
   const year = Number(taxYear);
   if (CRA_MILEAGE_RATES[year]) return CRA_MILEAGE_RATES[year];
-  const years = Object.keys(CRA_MILEAGE_RATES).map(Number).sort((a, b) => b - a);
-  return CRA_MILEAGE_RATES[years[0]];
+  throw new (require("../utils/apiError").ApiError)(400, "No mileage rate available for the requested year.");
 }
 
 // Returns the per-unit rate for display/audit purposes.

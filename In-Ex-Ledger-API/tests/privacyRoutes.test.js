@@ -57,6 +57,9 @@ function loadPrivacyRouter(options = {}) {
     if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") {
       return { rows: [], rowCount: 0 };
     }
+    if (/FROM ledger_amount_changes|FROM pending_file_cleanup|UPDATE ledger_revisions/i.test(sql)) return { rows: [] };
+    if (/SELECT storage_path AS path/.test(sql)) return { rows: [...state.receiptPaths, ...state.exportPaths].map(path=>({path})) };
+    if (/INSERT INTO pending_file_cleanup/.test(sql)) return { rowCount: 2 };
     if (/SELECT data_residency FROM users/i.test(sql)) {
       return { rows: [{ data_residency: state.dataResidency }], rowCount: 1 };
     }
@@ -123,6 +126,7 @@ function loadPrivacyRouter(options = {}) {
     if (/SELECT email,\s*password_hash FROM users/i.test(sql) || /SELECT password_hash FROM users/i.test(sql)) {
       return { rows: [{ email: "owner@example.com", password_hash: state.passwordHash }], rowCount: 1 };
     }
+    if (/SELECT id FROM users WHERE id=.*FOR UPDATE/.test(sql)) return { rows: [{id:state.userId}], rowCount: 1 };
     if (/SELECT id FROM businesses WHERE user_id = \$1/i.test(sql)) {
       return { rows: state.businesses.map((business) => ({ id: business.id })), rowCount: state.businesses.length };
     }
@@ -232,6 +236,7 @@ function loadPrivacyRouter(options = {}) {
     state.unlinkCalls.push(filePath);
   };
 
+  delete require.cache[require.resolve("../services/ledgerMaintenance")];
   delete require.cache[ROUTE_PATH];
 
   try {
@@ -330,7 +335,7 @@ test("privacy CSV export neutralizes spreadsheet formula cells", async () => {
   }
 });
 
-test("privacy delete removes invoices, bank connections, subscriptions, and cleans up managed files after commit", async () => {
+test("privacy reset preserves subscriptions and queues file cleanup before commit", async () => {
   const fixture = loadPrivacyRouter();
   try {
     const app = buildApp(fixture.router);
@@ -346,12 +351,11 @@ test("privacy delete removes invoices, bank connections, subscriptions, and clea
 
     assert.ok(deleteSqls.some((sql) => /DELETE FROM invoices_v1/i.test(sql)));
     assert.ok(deleteSqls.some((sql) => /DELETE FROM bank_connections/i.test(sql)));
-    assert.ok(deleteSqls.some((sql) => /DELETE FROM business_subscriptions/i.test(sql)));
+    assert.ok(deleteSqls.some((sql) => /DELETE FROM capital_assets/i.test(sql)));
+    assert.ok(!deleteSqls.some((sql) => /DELETE FROM business_subscriptions/i.test(sql)));
     assert.ok(fixture.state.queries.some(({ sql }) => sql === "COMMIT"));
-    assert.deepEqual(
-      fixture.state.unlinkCalls.sort(),
-      [MANAGED_EXPORT_PATH, "C:\\managed\\receipts\\receipt-1.pdf"].sort()
-    );
+    const queued = fixture.state.queries.findIndex(q=>q.sql.includes("INSERT INTO pending_file_cleanup"));
+    assert.ok(queued >= 0 && queued < fixture.state.queries.findIndex(q=>q.sql==="COMMIT"));
   } finally {
     fixture.cleanup();
   }

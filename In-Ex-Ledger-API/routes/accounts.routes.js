@@ -282,18 +282,18 @@ router.delete("/:id", asyncRoute(async (req, res) => {
   }
   const businessId = await resolveBusinessIdForUser(req.user);
 
-  // Block on active (non-deleted) transactions
+  // Preserve references from live and archived transactions
   const usage = await pool.query(
-    "SELECT COUNT(*) FROM transactions WHERE account_id = $1 AND business_id = $2 AND deleted_at IS NULL",
+    "SELECT COUNT(*) FROM transactions WHERE account_id = $1 AND business_id = $2",
     [req.params.id, businessId]
   );
   if (parseInt(usage.rows[0]?.count || "0", 10) > 0) {
     throw new ApiError(409, "This account cannot be deleted because it is in use.");
   }
 
-  // Block on active (non-deleted) recurring transactions
+  // Preserve references from live and archived recurring transactions
   const recurringUsage = await pool.query(
-    "SELECT COUNT(*) FROM recurring_transactions WHERE account_id = $1 AND business_id = $2 AND deleted_at IS NULL",
+    "SELECT COUNT(*) FROM recurring_transactions WHERE account_id = $1 AND business_id = $2",
     [req.params.id, businessId]
   );
   if (parseInt(recurringUsage.rows[0]?.count || "0", 10) > 0) {
@@ -305,20 +305,6 @@ router.delete("/:id", asyncRoute(async (req, res) => {
   try {
     await client.query("BEGIN");
 
-    // Soft-deleted transactions still hold the FK (ON DELETE RESTRICT).
-    // Null out their account reference so the account row can be removed.
-    await client.query(
-      "UPDATE transactions SET account_id = NULL WHERE account_id = $1 AND business_id = $2 AND deleted_at IS NOT NULL",
-      [req.params.id, businessId]
-    );
-
-    // Soft-deleted recurring_transactions have account_id NOT NULL, so we
-    // can't null it. Hard-delete them — they're already logically gone.
-    await client.query(
-      "DELETE FROM recurring_transactions WHERE account_id = $1 AND business_id = $2 AND deleted_at IS NOT NULL",
-      [req.params.id, businessId]
-    );
-
     result = await client.query(
       "DELETE FROM accounts WHERE id = $1 AND business_id = $2",
       [req.params.id, businessId]
@@ -327,6 +313,7 @@ router.delete("/:id", asyncRoute(async (req, res) => {
     await client.query("COMMIT");
   } catch (err) {
     await client.query("ROLLBACK");
+    if (err.code === "23503") throw new ApiError(409, "Account is still referenced.");
     throw err;
   } finally {
     client.release();

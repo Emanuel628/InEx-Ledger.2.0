@@ -61,7 +61,7 @@ function Transactions(props: PageProps) {
   const businessRegion = props.authUser?.business?.type === 'CA' ? 'CA' : 'US'
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [editingTransaction, setEditingTransaction] = useState<Transaction | null>(null)
-  const [recoveryRow, setRecoveryRow] = useState<{ row: CsvSkippedRow; accountName: string } | null>(null)
+  const [recoveryRow, setRecoveryRow] = useState<{ row: CsvSkippedRow; accountId: string } | null>(null)
   const [recoveredSkipRowKeys, setRecoveredSkipRowKeys] = useState<Set<number>>(new Set())
   const [expandedPanel, setExpandedPanel] = useState<string | null>(null)
   const [selectedTransaction, setSelectedTransaction] = useState<Transaction | null>(null)
@@ -170,8 +170,7 @@ function Transactions(props: PageProps) {
               }}
               recoveredRowKeys={recoveredSkipRowKeys}
               onRecoverRow={(row, accountId) => {
-                const accountName = accountOptions.find((account) => account.id === accountId)?.name || ''
-                setRecoveryRow({ row, accountName })
+                setRecoveryRow({ row, accountId })
                 setEditingTransaction(null)
                 setDrawerOpen(true)
               }}
@@ -225,7 +224,7 @@ function Transactions(props: PageProps) {
                   })
               )}
               transaction={editingTransaction}
-              initialDraft={recoveryRow ? skippedRowToDraftSeed(recoveryRow.row, recoveryRow.accountName) : undefined}
+              initialDraft={recoveryRow ? skippedRowToDraftSeed(recoveryRow.row, recoveryRow.accountId) : undefined}
               accounts={accountOptions}
               categories={categoryOptions}
               onAttachReceipt={(transaction) => setReceiptTransaction(transaction)}
@@ -672,7 +671,8 @@ function Transactions(props: PageProps) {
                 }}
                 onRun={(template) => {
                   void runRecurringTemplate(template.id)
-                    .then(async () => {
+                    .then(async ({ created }) => {
+                      if (!created) throw new Error('No recurring entry was posted. Check the schedule and active status.')
                       await refreshPageData()
                     })
                     .catch((error) => setDataError(error instanceof Error ? error.message : 'Unable to post recurring transaction.'))
@@ -1167,7 +1167,7 @@ function TransactionDrawer({
             Account
             <select value={draft.account} onChange={(event) => updateDraft('account', event.target.value)}>
               <option value="">Select account</option>
-              {accounts.map((account) => <option value={account.name} key={account.id}>{account.name}</option>)}
+              {accounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.id.slice(-6)}</option>)}
             </select>
           </label>
           <details className={needsReceiptReview || needsNotesReview ? 'field-needs-review' : undefined}>
@@ -1569,18 +1569,18 @@ function transactionToDraft(transaction: Transaction): TransactionDraft {
     description: transaction.description,
     date: transaction.dateIso,
     category: transaction.category,
-    account: transaction.account,
+    account: transaction.accountId || '',
     note: transaction.note,
   }
 }
 
-function skippedRowToDraftSeed(row: CsvSkippedRow, accountName: string): Partial<TransactionDraft> {
+function skippedRowToDraftSeed(row: CsvSkippedRow, accountId: string): Partial<TransactionDraft> {
   return {
     kind: row.type === 'income' ? 'Income' : 'Expense',
     amount: row.amount != null ? String(Math.abs(Number(row.amount))) : '',
     description: row.description || row.merchant_name || '',
     date: row.date || '',
-    account: accountName,
+    account: accountId,
   }
 }
 

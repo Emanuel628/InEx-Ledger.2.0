@@ -169,7 +169,8 @@ router.get("/cash-flow", asyncRoute(async (req, res) => {
     const recurringResult = await pool.query(
       `SELECT amount, type, cadence
        FROM recurring_transactions
-       WHERE business_id = $1 AND active = true`,
+       WHERE business_id = $1 AND active = true AND schedule_confirmed AND deleted_at IS NULL
+         AND start_date <= CURRENT_DATE AND (end_date IS NULL OR end_date >= CURRENT_DATE)`,
       [businessId]
     );
 
@@ -189,19 +190,17 @@ router.get("/seasonal", asyncRoute(async (req, res) => {
 
     // Average income per calendar month across all history
      const result = await pool.query(
-       `SELECT
-          EXTRACT(MONTH FROM date)::int AS month_num,
-          TO_CHAR(date, 'Month')        AS month_name,
-          AVG(${ANALYTICS_AMOUNT_EXPR}) AS avg_income,
-          SUM(${ANALYTICS_AMOUNT_EXPR}) AS total_income,
-          COUNT(*)                      AS transaction_count
-        FROM transactions
-        WHERE business_id = $1
-          AND type = 'income'
-          AND (is_adjustment = false OR is_adjustment IS NULL)
-          AND deleted_at IS NULL
-          AND (is_void = false OR is_void IS NULL)
-        GROUP BY month_num, month_name
+       `WITH monthly AS (
+          SELECT date_trunc('month', date) AS period,
+                 SUM(${ANALYTICS_AMOUNT_EXPR}) AS revenue, COUNT(*) AS entries
+          FROM transactions
+          WHERE business_id=$1 AND type='income' AND NOT COALESCE(is_adjustment,false)
+            AND deleted_at IS NULL AND NOT COALESCE(is_void,false)
+          GROUP BY 1
+        )
+        SELECT EXTRACT(MONTH FROM period)::int AS month_num, TO_CHAR(period,'Month') AS month_name,
+               AVG(revenue) AS avg_income, SUM(revenue) AS total_income, SUM(entries) AS transaction_count
+        FROM monthly GROUP BY 1,2
         ORDER BY month_num ASC`,
       [businessId]
     );

@@ -394,7 +394,7 @@ function Exports(props: PageProps) {
                     <td data-label="Mode">{item.mode}</td>
                     <td data-label="Period">{item.period}</td>
                     <td data-label="Status">
-                      <span className={`status-pill ${item.status === 'Stale' ? 'status-needs-review' : ''}`}>{item.status}</span>
+                      <span className={`status-pill ${item.status === 'Stale' ? 'status-needs-review' : ''}`}>{item.format === 'CSV' ? `${item.status} · Download uses latest data` : item.status}</span>
                     </td>
                     <td data-label="Generated">{item.generated}</td>
                     <td data-label="Actions" className="action-col receipt-actions">

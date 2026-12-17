@@ -237,6 +237,7 @@ router.post("/", asyncRoute(async (req, res) => {
     invalidateCategorySnapshots(businessId);
     res.status(201).json(result.rows[0]);
   } catch (err) {
+    if (err.code === "23503") throw new ApiError(409, "Category is still referenced.");
     if (isCategoryNameConflict(err)) {
       throw new ApiError(409, "A category with this name already exists.");
     }
@@ -350,6 +351,7 @@ router.put("/:id", asyncRoute(async (req, res) => {
     invalidateCategorySnapshots(businessId);
     res.json(result.rows[0]);
   } catch (err) {
+    if (err.code === "23503") throw new ApiError(409, "Category is still referenced.");
     if (isCategoryNameConflict(err)) {
       throw new ApiError(409, "A category with this name already exists.");
     }
@@ -382,7 +384,7 @@ router.delete("/:id", asyncRoute(async (req, res) => {
   }
 
   const usage = await pool.query(
-    "SELECT COUNT(*) FROM transactions WHERE category_id = $1 AND business_id = $2 AND deleted_at IS NULL",
+    "SELECT COUNT(*) FROM transactions WHERE category_id = $1 AND business_id = $2",
     [req.params.id, businessId]
   );
   if (parseInt(usage.rows[0]?.count || "0", 10) > 0) {
@@ -400,7 +402,10 @@ router.delete("/:id", asyncRoute(async (req, res) => {
   const del = await pool.query(
     "DELETE FROM categories WHERE id = $1 AND business_id = $2",
     [req.params.id, businessId]
-  );
+  ).catch(err => {
+    if (err.code === "23503") throw new ApiError(409, "Category is still referenced.");
+    throw err;
+  });
   if (del.rowCount === 0) {
     throw new ApiError(404, "Category not found.");
   }
@@ -459,6 +464,11 @@ router.post("/:id/merge", asyncRoute(async (req, res) => {
       await assertNoLockedPeriodTransactionsForCategory(pool, businessId, targetId, lockState);
     }
 
+    const archived = await client.query(
+      "SELECT 1 FROM transactions WHERE business_id=$1 AND category_id=$2 AND deleted_at IS NOT NULL LIMIT 1",
+      [businessId, sourceId]
+    );
+    if (archived.rowCount) throw new ApiError(409, "Archived transactions still reference this category.");
     const txResult = await client.query(
       "UPDATE transactions SET category_id = $1 WHERE business_id = $2 AND category_id = $3 AND deleted_at IS NULL",
       [targetId, businessId, sourceId]

@@ -1,6 +1,5 @@
 const express = require("express");
 const crypto = require("crypto");
-const fs = require("fs");
 const { Resend } = require("resend");
 const { pool } = require("../db.js");
 const { requireAuth, requireMfaIfEnabled } = require("../middleware/auth.middleware.js");
@@ -25,7 +24,6 @@ const {
 const { encryptTaxId } = require("../services/taxIdService.js");
 const { encryptGstHstNumber } = require("../services/gstHstNumberService.js");
 const { verifyPassword } = require("../utils/authUtils.js");
-const { isManagedReceiptPath } = require("../services/receiptStorage.js");
 const {
   getPreferredLanguageForUser,
   buildBusinessLifecycleEmail
@@ -666,7 +664,7 @@ async function updateOwnedBusinessProfile(userId, businessId, payload = {}) {
   if (Object.prototype.hasOwnProperty.call(payload, "gst_hst_registered") && typeof gst_hst_registered !== "boolean") {
     return { error: "gst_hst_registered must be a boolean" };
   }
-  
+
   const resolvedAccountingMethod = hasOwn("accounting_method")
   ? normalizeOptionalTrimmedString(String(accounting_method || "").toLowerCase())
   : current.accounting_method;
@@ -674,15 +672,15 @@ async function updateOwnedBusinessProfile(userId, businessId, payload = {}) {
   const resolvedMaterialParticipation = hasOwn("material_participation")
   ? material_participation
   : current.material_participation;
-  
+
   if (resolvedAccountingMethod && !VALID_ACCOUNTING_METHODS.has(resolvedAccountingMethod)) {
     return { error: "accounting_method must be 'cash' or 'accrual'" };
   }
-  
+
   if (resolvedRegion === "US" && typeof resolvedMaterialParticipation !== "boolean") {
     return { error: "material_participation is required for US businesses." }
   }
-  
+
   if (resolvedRegion === "CA" && !normalizedFiscalYear.value) {
     return { error: "fiscal_year_start is required for Canadian businesses." };
   }
@@ -864,7 +862,7 @@ router.post("/provision-add-on", asyncRoute(async (req, res) => {
         });
       }
     }
-    if (err.status && err.status < 500) {
+    if (err.status && (err.status < 500 || err.status === 503)) {
       throw err;
     }
     logError("POST /businesses/provision-add-on error:", err.message);
@@ -991,7 +989,7 @@ router.post("/", asyncRoute(async (req, res) => {
     } catch (_) {
       // noop
     }
-    if (err.status && err.status < 500) {
+    if (err.status && (err.status < 500 || err.status === 503)) {
       throw err;
     }
     logError("POST /businesses error:", err.message);
@@ -1032,48 +1030,7 @@ router.delete("/:id", businessDeleteLimiter, requireMfaIfEnabled, asyncRoute(asy
   }
 
   try {
-    // Verify that the business belongs to this user
-    const ownerCheck = await pool.query(
-      "SELECT id, name FROM businesses WHERE id = $1 AND user_id = $2 LIMIT 1",
-      [businessId, req.user.id]
-    );
-    if (!ownerCheck.rowCount) {
-      throw new ApiError(404, "Business not found.");
-    }
-    const businessName = ownerCheck.rows[0]?.name || "Business";
-
-    const activeBusinessId = await resolveBusinessIdForUser(req.user, { seedDefaults: false });
-    const billingBusinessId =
-      await findBillingAnchorBusinessIdForUser(req.user.id, activeBusinessId) || activeBusinessId;
-    const subscription = billingBusinessId
-      ? await getSubscriptionSnapshotForBusiness(billingBusinessId)
-      : null;
-
-    // Prevent deletion of the user's only business
-    const countCheck = await pool.query(
-      "SELECT COUNT(*)::int AS count FROM businesses WHERE user_id = $1",
-      [req.user.id]
-    );
-    const currentBusinessCount = Number(countCheck.rows[0]?.count || 0);
-    if (currentBusinessCount <= 1) {
-      throw new ApiError(409, "You cannot delete your only business account. Delete your account instead.");
-    }
-    const nextBusinessCount = Math.max(currentBusinessCount - 1, 1);
-    const nextAdditionalBusinesses = Math.max(nextBusinessCount - 1, 0);
-    const successorBusinessResult = await pool.query(
-      `SELECT id
-         FROM businesses
-        WHERE user_id = $1
-          AND id <> $2
-        ORDER BY
-          CASE WHEN id = $3 THEN 0 ELSE 1 END,
-          created_at ASC,
-          id ASC
-        LIMIT 1`,
-      [req.user.id, businessId, activeBusinessId]
-    );
-    const successorBusinessId = successorBusinessResult.rows[0]?.id || null;
-
+    let businessName;
     // Verify the user's password
     const userRow = await pool.query(
       "SELECT password_hash FROM users WHERE id = $1 LIMIT 1",
@@ -1090,22 +1047,59 @@ router.delete("/:id", businessDeleteLimiter, requireMfaIfEnabled, asyncRoute(asy
     // Delete in a transaction. Must clear recurring_transactions before accounts/categories
     // because of ON DELETE RESTRICT on account_id and category_id.
     const client = await pool.connect();
-    let storagePaths = [];
+
     let transactionCommitted = false;
     let stripeCompensation = null;
     try {
       await client.query("BEGIN");
-
-      // Collect receipt file paths before deleting DB rows.
-      const receiptFiles = await client.query(
-        "SELECT storage_path FROM receipts WHERE business_id = $1 AND storage_path IS NOT NULL",
-        [businessId]
+      const lockKey = BigInt("0x" + crypto.createHash("sha256").update(String(req.user.id)).digest("hex").slice(0, 15));
+      await client.query("SELECT pg_advisory_xact_lock($1)", [String(lockKey)]);
+      const owner = await client.query("SELECT active_business_id FROM users WHERE id=$1 FOR UPDATE", [req.user.id]);
+      // Verify that the business belongs to this user
+      const ownerCheck = await client.query(
+        "SELECT id, name FROM businesses WHERE id = $1 AND user_id = $2 LIMIT 1",
+        [businessId, req.user.id]
       );
-      storagePaths = receiptFiles.rows
-        .map((row) => row.storage_path)
-        .filter((filePath) => isManagedReceiptPath(filePath));
+      if (!ownerCheck.rowCount) {
+        throw new ApiError(404, "Business not found.");
+      }
+      businessName = ownerCheck.rows[0]?.name || "Business";
 
-      // Clear runs first (CASCADE would handle this, but be explicit)
+      const activeBusinessId = owner.rows[0]?.active_business_id;
+      const billingBusinessId =
+        await findBillingAnchorBusinessIdForUser(req.user.id, activeBusinessId, client) || activeBusinessId;
+      const subscription = billingBusinessId
+        ? await getSubscriptionSnapshotForBusiness(billingBusinessId, client)
+        : null;
+
+      // Prevent deletion of the user's only business
+      const countCheck = await client.query(
+        "SELECT COUNT(*)::int AS count FROM businesses WHERE user_id = $1",
+        [req.user.id]
+      );
+      const currentBusinessCount = Number(countCheck.rows[0]?.count || 0);
+      if (currentBusinessCount <= 1) {
+        throw new ApiError(409, "You cannot delete your only business account. Delete your account instead.");
+      }
+      const nextBusinessCount = Math.max(currentBusinessCount - 1, 1);
+      const nextAdditionalBusinesses = Math.max(nextBusinessCount - 1, 0);
+      const successorBusinessResult = await client.query(
+        `SELECT id
+           FROM businesses
+          WHERE user_id = $1
+            AND id <> $2
+          ORDER BY
+            CASE WHEN id = $3 THEN 0 ELSE 1 END,
+            created_at ASC,
+            id ASC
+          LIMIT 1`,
+        [req.user.id, businessId, activeBusinessId]
+      );
+      const successorBusinessId = successorBusinessResult.rows[0]?.id || null;
+
+      // Keep cleanup work durable across crashes after commit.
+      await require("../services/ledgerMaintenance").queueFiles(client, [businessId]);
+      await client.query("DELETE FROM support_artifacts WHERE business_id=$1", [businessId]);
       await client.query(
         "DELETE FROM recurring_transaction_runs WHERE business_id = $1",
         [businessId]
@@ -1137,8 +1131,6 @@ router.delete("/:id", businessDeleteLimiter, requireMfaIfEnabled, asyncRoute(asy
 
       if (nextBillingBusinessId && subscription?.effectiveTier === PLAN_V1) {
         if (subscription?.stripeSubscriptionId) {
-          // A Stripe outage or API error must not block deleting the business locally --
-          // the Stripe subscription slot count will simply be reconciled on its next sync.
           try {
             const stripeMutation = await applyStripeBusinessSlotState({
               subscription,
@@ -1154,11 +1146,12 @@ router.delete("/:id", businessDeleteLimiter, requireMfaIfEnabled, asyncRoute(asy
               );
             }
           } catch (stripeSyncErr) {
-            logError("DELETE /businesses/:id: Stripe business slot sync failed, deleting business anyway", {
+            logError("DELETE /businesses/:id: Stripe business slot sync failed", {
               businessId,
               userId: req.user?.id,
               err: stripeSyncErr.message
             });
+            throw new ApiError(503, "Billing update failed. Business deletion was rolled back.");
           }
         } else if (nextBillingBusinessId !== billingBusinessId) {
           await updateAnchorAdditionalBusinesses(client, nextBillingBusinessId, nextAdditionalBusinesses);
@@ -1186,21 +1179,7 @@ router.delete("/:id", businessDeleteLimiter, requireMfaIfEnabled, asyncRoute(asy
       await client.query("COMMIT");
       transactionCommitted = true;
 
-      await Promise.all(
-        storagePaths.map(async (filePath) => {
-          try {
-            await fs.promises.unlink(filePath);
-          } catch (unlinkErr) {
-            if (unlinkErr.code !== "ENOENT") {
-              logError("DELETE /businesses/:id: failed to unlink receipt file", {
-                filePath,
-                err: unlinkErr.message
-              });
-            }
-          }
-        })
-      );
-
+      void require("../services/ledgerMaintenance").drain().catch(err => logError("Cleanup pending", err));
     } catch (err) {
       if (!transactionCommitted) {
         await client.query("ROLLBACK");
@@ -1247,7 +1226,7 @@ router.delete("/:id", businessDeleteLimiter, requireMfaIfEnabled, asyncRoute(asy
     });
   } catch (err) {
     logError("DELETE /businesses/:id error:", err.message);
-    if (err.status && err.status < 500) {
+    if (err.status && (err.status < 500 || err.status === 503)) {
       throw err;
     }
     throw new ApiError(500, "Failed to delete business.");

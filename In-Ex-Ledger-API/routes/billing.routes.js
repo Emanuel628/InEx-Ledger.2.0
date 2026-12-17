@@ -133,43 +133,36 @@ const webhookLimiter = rateLimit({
 
 // Stripe can retry failed deliveries for up to 72 h; keep IDs for 7 days so a
 // late retry is never treated as a new event.
-const _WEBHOOK_IDEMPOTENCY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const _WEBHOOK_IDEMPOTENCY_CLEANUP_PROBABILITY = 0.01;
-
-async function reserveWebhookEvent(eventId) {
-  if (!eventId) {
-    logWarn("Stripe webhook missing event id; skipping processing");
-    return false;
-  }
-
-  const insertResult = await pool.query(
-    `INSERT INTO stripe_webhook_events (event_id, processed_at)
-     VALUES ($1, NOW())
-     ON CONFLICT (event_id) DO NOTHING`,
-    [eventId],
+async function reserveWebhookEvent(eventId, leaseId) {
+  const claim = await pool.query(
+    `INSERT INTO stripe_webhook_events (event_id, processed_at, lease_id, lease_until)
+     VALUES ($1, NOW(), $2, NOW() + INTERVAL '5 minutes')
+     ON CONFLICT (event_id) DO UPDATE
+       SET lease_id = EXCLUDED.lease_id, lease_until = EXCLUDED.lease_until
+       WHERE stripe_webhook_events.lease_until <= NOW()`,
+    [eventId, leaseId],
   );
-
-  // Opportunistic TTL cleanup to keep this table bounded with minimal overhead.
-  if (Math.random() < _WEBHOOK_IDEMPOTENCY_CLEANUP_PROBABILITY) {
-    await pool.query(
-      `DELETE FROM stripe_webhook_events
-        WHERE processed_at < NOW() - ($1::bigint * INTERVAL '1 millisecond')`,
-      [_WEBHOOK_IDEMPOTENCY_TTL_MS],
-    );
-  }
-
-  return insertResult.rowCount > 0;
+  if (claim.rowCount) return "claimed";
+  const existing = await pool.query(
+    "SELECT lease_id FROM stripe_webhook_events WHERE event_id = $1", [eventId]
+  );
+  return existing.rows[0]?.lease_id === null ? "completed" : "busy";
 }
 
-async function releaseWebhookEvent(eventId) {
-  if (!eventId) {
-    return;
-  }
+async function finishWebhookEvent(eventId, leaseId, client) {
+  const done = await client.query(
+    `UPDATE stripe_webhook_events SET processed_at = NOW(), lease_id = NULL, lease_until = NULL
+       WHERE event_id = $1 AND lease_id = $2`,
+    [eventId, leaseId],
+  );
+  if (!done.rowCount) throw new Error("Webhook reservation expired");
 
+}
+
+async function releaseWebhookEvent(eventId, leaseId) {
   await pool.query(
-    `DELETE FROM stripe_webhook_events
-      WHERE event_id = $1`,
-    [eventId],
+    "DELETE FROM stripe_webhook_events WHERE event_id = $1 AND lease_id = $2",
+    [eventId, leaseId],
   );
 }
 
@@ -376,8 +369,8 @@ async function buildVerifiedPricingTable(currency) {
   };
 }
 
-async function findBusinessByStripeCustomerId(stripeCustomerId) {
-  const result = await pool.query(
+async function findBusinessByStripeCustomerId(stripeCustomerId, db = pool) {
+  const result = await db.query(
     `SELECT business_id
        FROM business_subscriptions
       WHERE stripe_customer_id = $1
@@ -933,6 +926,7 @@ async function fetchBillingOverviewForBusiness(billingBusinessId) {
 }
 
 async function sendBillingEmail({
+  eventId,
   businessId,
   kind,
   details,
@@ -952,7 +946,7 @@ async function sendBillingEmail({
       invoiceUrl,
       billingUrl,
     });
-    const dedupeKey = buildEmailDedupeKey(
+    const dedupeKey = eventId ? buildEmailDedupeKey("webhook", businessId, [eventId, kind]) : buildEmailDedupeKey(
       "billing-lifecycle",
       businessId,
       [
@@ -972,6 +966,10 @@ async function sendBillingEmail({
       metadata: { kind, actionUrl: actionUrl || null, invoiceUrl: invoiceUrl || null },
     });
     if (!reserved) {
+      if (eventId) {
+        const previous = await pool.query("SELECT status FROM email_delivery_dedupe WHERE dedupe_key=$1", [dedupeKey]);
+        if (previous.rows[0]?.status !== "sent") throw new Error("Email reservation is still pending");
+      }
       logInfo("Billing lifecycle email skipped by dedupe", {
         businessId,
         kind,
@@ -986,9 +984,10 @@ async function sendBillingEmail({
         subject: emailContent.subject,
         html: emailContent.html,
         text: emailContent.text,
-      });
+      }, eventId ? { idempotencyKey: dedupeKey } : undefined);
       if (result?.error) {
         await markEmailDeliveryFailed(pool, dedupeKey, result.error);
+        if (eventId) throw new Error("Billing delivery failed");
         logWarn("Billing lifecycle email provider error", {
           businessId,
           kind,
@@ -1011,6 +1010,7 @@ async function sendBillingEmail({
       to: contact.email,
     });
   } catch (err) {
+    if (eventId) throw err;
     logWarn("Billing lifecycle email failed", {
       businessId,
       kind,
@@ -2147,9 +2147,11 @@ router.post("/webhook", webhookLimiter, async (req, res) => {
   // Idempotency: reserve event ID before acknowledging. This ensures that if
   // the DB is temporarily unavailable, Stripe receives a non-2xx response and
   // retries the delivery instead of silently losing the event.
+  if (!event?.id) return res.status(400).json({ error: "Missing event id" });
+  const leaseId = crypto.randomUUID();
   let reserved;
   try {
-    reserved = await reserveWebhookEvent(event.id);
+    reserved = await reserveWebhookEvent(event.id, leaseId);
   } catch (err) {
     logError("Stripe webhook idempotency reservation failed:", {
       eventId: event.id,
@@ -2160,7 +2162,10 @@ router.post("/webhook", webhookLimiter, async (req, res) => {
       .json({ error: "Webhook processing temporarily unavailable" });
   }
 
-  if (!reserved) {
+  if (reserved === "busy") {
+    return res.status(503).json({ error: "Event still processing. Retry later." });
+  }
+  if (reserved === "completed") {
     logInfo("Stripe webhook duplicate skipped", {
       eventId: event.id,
       eventType: event.type,
@@ -2169,18 +2174,34 @@ router.post("/webhook", webhookLimiter, async (req, res) => {
   }
 
   try {
-    await handleStripeWebhookEvent(event, {
-      buildAppUrl,
-      findBusinessByStripeCustomerId,
-      formatBillingCurrencyAmount,
-      formatBillingIntervalLabel,
-      formatDateLabel,
-      sendBillingEmail,
-    });
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      // A second delivery cannot take over a lease while this row is locked.
+      const owner = await client.query(
+        "SELECT 1 FROM stripe_webhook_events WHERE event_id=$1 AND lease_id=$2 FOR UPDATE", [event.id, leaseId]
+      );
+      if (!owner.rowCount) throw new Error("Lost webhook reservation");
+      await handleStripeWebhookEvent(event, {
+        client, buildAppUrl, formatBillingCurrencyAmount, formatBillingIntervalLabel, formatDateLabel,
+        findBusinessByStripeCustomerId: id => findBusinessByStripeCustomerId(id, client),
+        sendBillingEmail: payload => client.query(
+          `INSERT INTO billing_notices(event_id,kind,business_id,payload) VALUES($1,$2,$3,$4)
+           ON CONFLICT DO NOTHING`, [event.id, payload.kind, payload.businessId, payload])
+      });
+      await finishWebhookEvent(event.id, leaseId, client);
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    void deliverBillingNotices().catch(err => logWarn("Billing notification pending", err.message));
     return res.status(200).json({ received: true });
   } catch (err) {
     try {
-      await releaseWebhookEvent(event.id);
+      await releaseWebhookEvent(event.id, leaseId);
     } catch (releaseErr) {
       logError("Stripe webhook idempotency release failed:", {
         eventId: event.id,
@@ -2199,5 +2220,21 @@ router.post("/webhook", webhookLimiter, async (req, res) => {
   }
 });
 
+async function deliverBillingNotices() {
+  const jobs = await pool.query(
+    `UPDATE billing_notices SET next_attempt=now()+interval '5 minutes'
+       WHERE (event_id,kind) IN (SELECT event_id,kind FROM billing_notices
+        WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 25 FOR UPDATE SKIP LOCKED)
+       RETURNING event_id,kind,payload`);
+  for (const job of jobs.rows) {
+    try {
+      await sendBillingEmail({ ...job.payload, eventId: job.event_id });
+      await pool.query("DELETE FROM billing_notices WHERE event_id=$1 AND kind=$2", [job.event_id, job.kind]);
+    } catch (error) {
+      logWarn("Billing notice will retry", error.message);
+    }
+  }
+}
+router.deliverBillingNotices = deliverBillingNotices;
 module.exports = router;
 

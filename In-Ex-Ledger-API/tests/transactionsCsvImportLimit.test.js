@@ -10,40 +10,20 @@ process.env.FIELD_ENCRYPTION_KEY =
   "0000000000000000000000000000000000000000000000000000000000000000";
 
 const {
-  countImportableCsvRows,
-  isPlannedCsvDuplicate
+  countImportableCsvRows
 } = require("../services/transactionCsvImportService.js");
 
-test("isPlannedCsvDuplicate matches same-file duplicates within the 2-day window", () => {
-  const plannedRows = [{
-    accountId: "acct-1",
-    date: "2026-05-01",
-    amount: 42,
-    type: "expense",
-    description: "Coffee shop"
-  }];
-
-  assert.equal(
-    isPlannedCsvDuplicate(plannedRows, {
-      accountId: "acct-1",
-      date: "2026-05-03",
-      amount: 42,
-      type: "expense",
-      description: "Coffee shop"
-    }),
-    true
-  );
-
-  assert.equal(
-    isPlannedCsvDuplicate(plannedRows, {
-      accountId: "acct-1",
-      date: "2026-05-04",
-      amount: 42,
-      type: "expense",
-      description: "Coffee shop"
-    }),
-    false
-  );
+test("one prior payment consumes only one matching statement line", async () => {
+  const duplicateRows = new Set();
+  const row = { date: "2026-05-01", description: "Coffee", amount: "-4.50" };
+  const count = await countImportableCsvRows([row, row], {
+    dateCol: "date", descCol: "description", amountCol: "amount"
+  }, {
+    duplicateRows,
+    findDuplicateCandidatesFn: async () => [{ id: "prior" }]
+  });
+  assert.equal(count, 1);
+  assert.deepEqual([...duplicateRows], [0]);
 });
 
 test("countImportableCsvRows excludes rows that would later be skipped", async () => {
@@ -83,6 +63,7 @@ test("countImportableCsvRows excludes rows that would later be skipped", async (
     }
   });
 
-  assert.equal(count, 1);
-  assert.deepEqual(duplicateChecks, ["Alpha", "DB duplicate"]);
+  // Both statement lines count when no previous payment matches.
+  assert.equal(count, 2);
+  assert.deepEqual(duplicateChecks, ["Alpha", "Alpha", "DB duplicate"]);
 });

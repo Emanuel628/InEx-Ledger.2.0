@@ -33,6 +33,7 @@ async function assertConsistentClaimMethodForYear(db, { businessId, taxYear, cla
       WHERE business_id = $1
         AND tax_year = $2
         AND transaction_id != $3
+        AND EXISTS (SELECT 1 FROM transactions t WHERE t.id=vehicle_expense_details.transaction_id AND t.deleted_at IS NULL AND NOT COALESCE(t.is_void,false))
       LIMIT 1`,
     [businessId, taxYear, transactionId]
   );
@@ -96,8 +97,12 @@ function computeVehicleDeduction(options = {}) {
 
 async function getVehicleClaimDetail(transactionId, businessId) {
   const result = await pool.query(
-    `SELECT * FROM vehicle_expense_details
-     WHERE transaction_id = $1 AND business_id = $2`,
+    `SELECT ved.*,
+       CASE WHEN ved.claim_method='actual' THEN round(coalesce(nullif(t.converted_amount,0),t.amount)*ved.business_use_pct/100,2)
+         ELSE ved.calculated_deduction END AS calculated_deduction
+       FROM vehicle_expense_details ved JOIN transactions t ON t.id=ved.transaction_id AND t.business_id=ved.business_id
+       WHERE ved.transaction_id=$1 AND ved.business_id=$2 AND t.type='expense' AND t.deleted_at IS NULL
+         AND NOT coalesce(t.is_void,false) AND ved.tax_year=extract(year FROM t.date)`,
     [transactionId, businessId]
   );
   return result.rows[0] || null;
@@ -111,12 +116,23 @@ async function upsertVehicleClaimDetail(transactionId, businessId, data) {
     distance,
     distanceUnit,
     businessUsePct,
-    amount,
     region
   } = data;
 
   try {
     await client.query("BEGIN");
+    const { ApiError } = require("../utils/apiError");
+    const source = await client.query(
+      `SELECT COALESCE(NULLIF(t.converted_amount,0),t.amount) AS basis, b.region,
+              t.date <= b.locked_through_date AS locked, EXTRACT(YEAR FROM t.date)::int AS year
+         FROM transactions t JOIN businesses b ON b.id=t.business_id
+        WHERE t.id=$1 AND t.business_id=$2 AND t.type='expense' AND t.deleted_at IS NULL
+          AND NOT COALESCE(t.is_void,false) AND NOT COALESCE(t.is_adjustment,false)
+        FOR UPDATE OF t FOR SHARE OF b`, [transactionId, businessId]);
+    const expense = source.rows[0];
+    if (!expense) throw new ApiError(400, "An active expense is required.");
+    if (expense.locked) throw new ApiError(409, "Accounting period is locked.");
+    if (expense.year !== taxYear || expense.region !== region) throw new ApiError(400, "Claim year or region does not match the expense.");
     await lockVehicleClaimElection(client, businessId, taxYear);
 
     const { normalizedRegion, method } = validateClaimMethodForRegion(claimMethod, region);
@@ -148,7 +164,7 @@ async function upsertVehicleClaimDetail(transactionId, businessId, data) {
       taxYear,
       distance,
       distanceUnit,
-      amount,
+      amount: expense.basis,
       businessUsePct,
       priorYearKm
     });

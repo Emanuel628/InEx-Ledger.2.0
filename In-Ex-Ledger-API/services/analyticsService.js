@@ -179,7 +179,7 @@ function buildDashboardPayload({
   };
 
   const hasCurrentMonthIncome = currentMonth.income > 0;
-  if (!hasCurrentMonthIncome) {
+  if (!hasCurrentMonthIncome && currentMonth.expense === 0) {
     const latestIncomeMonthIndex = [...months]
       .map((entry, index) => ({ entry, index }))
       .reverse()
@@ -197,7 +197,7 @@ function buildDashboardPayload({
         income: Number(fallbackMonth.income.toFixed(2)),
         expense: Number(fallbackMonth.expense.toFixed(2)),
         net: Number(fallbackMonth.net.toFixed(2)),
-        days_elapsed: new Date(firstDayOfMonthFromKey(fallbackMonth.month)).getUTCDate(),
+        days_elapsed: new Date(Date.UTC(Number(fallbackMonth.month.slice(0,4)), Number(fallbackMonth.month.slice(5,7)), 0)).getUTCDate(),
         days_in_month: new Date(
           Number(fallbackMonth.month.slice(0, 4)),
           Number(fallbackMonth.month.slice(5, 7)),

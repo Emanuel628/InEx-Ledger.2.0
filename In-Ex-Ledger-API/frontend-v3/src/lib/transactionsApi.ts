@@ -105,6 +105,7 @@ export type RecurringTemplate = {
   note: string
   cadence: string
   startDate: string
+  needsConfirmation?: boolean
   nextRunDate: string
   endDate: string
   lastRunDate: string
@@ -113,6 +114,7 @@ export type RecurringTemplate = {
 }
 
 export type RecurringTemplateDraft = {
+  confirmBackfill?: boolean
   kind: 'Income' | 'Expense'
   amount: string
   description: string
@@ -186,6 +188,7 @@ type LegacyRecurringTemplate = {
   note?: string | null
   cadence?: string | null
   start_date?: string | null
+  schedule_confirmed?: boolean
   next_run_date?: string | null
   end_date?: string | null
   last_run_date?: string | null
@@ -281,13 +284,8 @@ export async function saveTransactionDraft(
   categories: CategoryOption[],
 ) {
   const kind = draft.kind === 'Income' ? 'income' : 'expense'
-  const account = transaction && transaction.account === draft.account
-    ? { id: transaction.accountId, name: transaction.account }
-    : accounts.find((item) => item.name === draft.account)
-  const category = transaction && transaction.category === draft.category
-    ? { id: transaction.categoryId, name: transaction.category, kind, isActive: true, taxLine: '', taxLineLabel: '', displayLabel: transaction.category }
-    : categories.find((item) => item.name === draft.category && item.kind === kind)
-    || categories.find((item) => item.name === draft.category)
+  const account = accounts.find((item) => item.id === draft.account)
+  const category = categories.find((item) => item.name === draft.category && item.kind === kind)
   const amount = Number(draft.amount.replace(/[$,]/g, ''))
 
   if (!account) {
@@ -409,6 +407,7 @@ export async function saveRecurringTemplateDraft(draft: RecurringTemplateDraft, 
     note: draft.note.trim(),
     cadence: draft.cadence,
     start_date: draft.startDate,
+    confirm_backfill: draft.confirmBackfill === true,
     end_date: draft.endDate || '',
     cleared_default: draft.clearedDefault,
     active: draft.active,
@@ -496,6 +495,7 @@ function mapRecurringTemplate(row: LegacyRecurringTemplate): RecurringTemplate {
     note: row.note || '',
     cadence: row.cadence || 'monthly',
     startDate: String(row.start_date || '').slice(0, 10),
+    needsConfirmation: row.schedule_confirmed === false,
     nextRunDate: String(row.next_run_date || '').slice(0, 10),
     endDate: String(row.end_date || '').slice(0, 10),
     lastRunDate: String(row.last_run_date || '').slice(0, 10),

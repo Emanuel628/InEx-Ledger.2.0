@@ -92,6 +92,8 @@ function encodeBase64(buffer) {
   return Buffer.from(buffer).toString("base64");
 }
 
+import PDFDocument from "pdfkit";
+
 function buildPdfContent(job, taxId, redact = false) {
   const divider = "─".repeat(60);
   const thin = "·".repeat(60);
@@ -160,7 +162,16 @@ function buildPdfContent(job, taxId, redact = false) {
     divider
   ].join("\n");
 
-  return Buffer.from(`${header}${txSection}${footer}\n`, "utf-8");
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({ margin: 36, size: "LETTER", bufferPages: true });
+    const chunks = [];
+    doc.on("data", chunk => chunks.push(chunk));
+    doc.on("error", reject);
+    doc.font("Courier").fontSize(9).text(`${header}${txSection}${footer}`.replaceAll("─", "-"));
+    const pages = doc.bufferedPageRange().count;
+    doc.on("end", () => resolve({ bytes: Buffer.concat(chunks), pages }));
+    doc.end();
+  });
 }
 
 const app = express();
@@ -201,19 +212,19 @@ app.post("/generate", async (req, res) => {
   const includeTaxId = Boolean(job.includeTaxId);
   try {
     const taxId = includeTaxId ? await decryptTaxId(job.taxId_jwe) : null;
-    const fullPdfBuffer = buildPdfContent(job, taxId, false);
-    const redactedPdfBuffer = buildPdfContent(job, taxId, true);
+    const fullPdfBuffer = await buildPdfContent(job, taxId, false);
+    const redactedPdfBuffer = await buildPdfContent(job, taxId, true);
 
     logInfo("Worker generated PDFs", { jobId: job.jobId, includeTaxId });
 
     res.json({
       jobId: job.jobId,
-      fullPdf: encodeBase64(fullPdfBuffer),
-      redactedPdf: encodeBase64(redactedPdfBuffer),
+      fullPdf: encodeBase64(fullPdfBuffer.bytes),
+      redactedPdf: encodeBase64(redactedPdfBuffer.bytes),
       metadata: {
         language: job.exportLang || "en",
         currency: job.currency || "USD",
-        pageCount: 2,
+        pageCount: fullPdfBuffer.pages,
         taxIdIncluded: includeTaxId && Boolean(taxId)
       }
     });

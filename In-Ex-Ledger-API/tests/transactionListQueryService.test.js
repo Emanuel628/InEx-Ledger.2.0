@@ -18,7 +18,7 @@ const NOW = new Date("2026-06-15T12:00:00.000Z");
 test("getTransactionPeriodBounds returns this-month/last-month/ytd bounds in UTC", () => {
   assert.deepEqual(getTransactionPeriodBounds("this-month", NOW), { start: "2026-06-01", end: "2026-07-01" });
   assert.deepEqual(getTransactionPeriodBounds("last-month", NOW), { start: "2026-05-01", end: "2026-06-01" });
-  assert.deepEqual(getTransactionPeriodBounds("ytd", NOW), { start: "2026-01-01", end: "2027-01-01" });
+  assert.deepEqual(getTransactionPeriodBounds("ytd", NOW), { start: "2026-01-01", end: "2026-06-16" });
   assert.equal(getTransactionPeriodBounds("all", NOW), null);
 });
 
@@ -58,7 +58,7 @@ test("buildTransactionListFilters rejects an invalid type/period/date/v3_status/
 
 test("buildTransactionListFilters resolves periodBounds from the period filter", () => {
   const filters = buildTransactionListFilters({ period: "ytd" }, NOW);
-  assert.deepEqual(filters.periodBounds, { start: "2026-01-01", end: "2027-01-01" });
+  assert.deepEqual(filters.periodBounds, { start: "2026-01-01", end: "2026-06-16" });
 });
 
 test("buildTransactionListWhereClause always scopes to business and excludes deleted/void/adjustment rows", () => {
@@ -117,14 +117,14 @@ test("buildTransactionListWhereClause threads period bounds as two date-comparis
   const { whereSql, params } = buildTransactionListWhereClause(["biz-1"], filters);
   assert.match(whereSql, /t\.date >= \$2/);
   assert.match(whereSql, /t\.date < \$3/);
-  assert.deepEqual(params.slice(1), ["2026-01-01", "2027-01-01"]);
+  assert.deepEqual(params.slice(1), ["2026-01-01", "2026-06-16"]);
 });
 
-test("buildTransactionReviewSourceQuery reuses the where clause params unmodified and caps at 50000 rows", () => {
+test("buildTransactionReviewSourceQuery reuses the where clause params unmodified without truncating older matches", () => {
   const { whereSql, params } = buildTransactionListWhereClause(["biz-1"], buildTransactionListFilters({}, NOW));
   const query = buildTransactionReviewSourceQuery(whereSql, params);
   assert.match(query.sql, /WHERE t\.business_id = ANY\(\$1::uuid\[\]\)/);
-  assert.match(query.sql, /LIMIT 50000/);
+  assert.doesNotMatch(query.sql, /LIMIT /);
   assert.match(query.sql, /LEFT JOIN \(\s*SELECT transaction_id, COUNT\(\*\)::int AS receipt_count/);
   assert.deepEqual(query.params, params);
 });
@@ -168,7 +168,7 @@ test("buildTransactionSummaryQuery derives month/current-year/previous-year boun
   assert.deepEqual(query.params, [
     ["biz-1"],
     "2026-06-01", "2026-07-01",
-    "2026-01-01", "2027-01-01",
+    "2026-01-01", "2026-06-16",
     "2025-01-01", "2026-01-01"
   ]);
 });

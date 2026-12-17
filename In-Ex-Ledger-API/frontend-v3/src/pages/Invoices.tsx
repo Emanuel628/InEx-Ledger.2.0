@@ -96,12 +96,16 @@ function Invoices(props: PageProps) {
 
   const summary = useMemo(() => {
     const needsAction = invoices.filter((invoice) => invoice.status === 'Draft' || invoice.status === 'Overdue').length
-    const outstanding = invoices
-      .filter((invoice) => invoice.status === 'Sent' || invoice.status === 'Overdue')
-      .reduce((sum, invoice) => sum + invoice.amount, 0)
-    const paid = invoices
-      .filter((invoice) => invoice.status === 'Paid' && invoice.issueDate.startsWith(new Date().toISOString().slice(0, 7)))
-      .reduce((sum, invoice) => sum + invoice.amount, 0)
+    function totals(rows: InvoiceRecord[]) {
+      const cents = new Map<string, number>()
+      for (const row of rows) {
+        cents.set(row.currency, (cents.get(row.currency) || 0) + Math.round(row.amount * 100))
+      }
+      return Array.from(cents, ([code, value]) => `${code} ${formatMoney(value / 100, code)}`).join(' · ') || formatMoney(0)
+    }
+    const outstanding = totals(invoices.filter(row => row.status === 'Sent' || row.status === 'Overdue'))
+    const month = new Date().toISOString().slice(0, 7)
+    const paid = totals(invoices.filter(row => row.status === 'Paid' && row.paidAt.startsWith(month)))
     const drafts = invoices.filter((invoice) => invoice.status === 'Draft').length
 
     return { needsAction, outstanding, paid, drafts }
@@ -127,12 +131,11 @@ function Invoices(props: PageProps) {
   }
 
   function handleSave(draft: InvoiceDraft, sendAfterSave: boolean, attachments: File[]) {
-    return saveInvoiceDraft(draft, editingInvoice, sendAfterSave, attachments)
+    return saveInvoiceDraft(draft, editingInvoice, sendAfterSave, attachments, setEditingInvoice)
       .then(() => {
         closeDrawer()
         return refreshInvoices()
       })
-      .catch((error) => setDataError(error instanceof Error ? error.message : 'Unable to save invoice.'))
   }
 
   function handleStatus(invoice: InvoiceRecord, status: 'draft' | 'sent' | 'paid' | 'void') {
@@ -179,8 +182,8 @@ function Invoices(props: PageProps) {
 
         <section className="summary-strip" aria-label="Invoice summary">
           <SummaryItem label="Needs action" value={String(summary.needsAction)} tone="review" icon={AlertTriangle} />
-          <SummaryItem label="Outstanding" value={formatMoney(summary.outstanding)} tone="net" icon={FileText} />
-          <SummaryItem label="Paid this month" value={formatMoney(summary.paid)} tone="income" icon={CheckCircle2} />
+          <SummaryItem label="Outstanding" value={summary.outstanding} tone="net" icon={FileText} />
+          <SummaryItem label="Paid this month" value={summary.paid} tone="income" icon={CheckCircle2} />
           <SummaryItem label="Drafts" value={String(summary.drafts)} tone="expense" icon={Mail} />
         </section>
 
@@ -281,10 +284,12 @@ function Invoices(props: PageProps) {
                         </button>
                         {actionMenuId === invoice.id ? (
                           <div className="row-action-menu invoice-action-menu" role="menu">
-                            <button type="button" onClick={() => openDrawer(invoice)}>View / edit</button>
-                            <button type="button" onClick={() => handleSend(invoice)}>Send invoice</button>
-                            <button type="button" onClick={() => handleStatus(invoice, 'paid')}>Mark paid</button>
-                            <button type="button" onClick={() => handleStatus(invoice, 'void')}>Void invoice</button>
+                            {invoice.status !== 'Paid' && invoice.status !== 'Void' && <>
+                              <button type="button" onClick={() => openDrawer(invoice)}>View / edit</button>
+                              <button type="button" onClick={() => handleStatus(invoice, 'paid')}>Mark paid</button>
+                              <button type="button" onClick={() => handleStatus(invoice, 'void')}>Void invoice</button>
+                            </>}
+                            {invoice.status !== 'Void' && <button type="button" onClick={() => handleSend(invoice)}>Send invoice</button>}
                             <button className="is-danger" type="button" onClick={() => handleDelete(invoice)}>Delete invoice</button>
                           </div>
                         ) : null}
@@ -366,11 +371,15 @@ function InvoiceDrawer({
     maxAttachments,
     accept,
   } = useFileAttachments()
-  const subtotal = Number(draft.quantity || 0) * Number(draft.unitPrice || 0)
+  const [saving, setSaving] = useState(false)
+  const extraItems = invoice?.lineItems.slice(1) || []
+  const subtotal = extraItems.reduce((sum, item) => sum + Number((item.quantity * item.unitPrice).toFixed(2)),
+    Number((Number(draft.quantity || 0) * Number(draft.unitPrice || 0)).toFixed(2)))
   const tax = subtotal * (Number(draft.taxRatePercent || 0) / 100)
   const total = subtotal + tax
 
   useEffect(() => {
+    if (saving) return
     setDraft(invoice ? draftFromInvoice(invoice) : blankInvoiceDraft(currency))
     setError('')
     clearAttachments()
@@ -382,8 +391,11 @@ function InvoiceDrawer({
 
   function save(sendAfterSave: boolean) {
     setError('')
+    if (saving) return
+    setSaving(true)
     onSave(draft, sendAfterSave, attachments)
       .catch((saveError) => setError(saveError instanceof Error ? saveError.message : 'Unable to save invoice.'))
+      .finally(() => setSaving(false))
   }
 
   return (
@@ -472,6 +484,9 @@ function InvoiceDrawer({
           </section>
 
           <section className="invoice-total-preview" aria-label="Invoice total">
+            {extraItems.map((item, index) => (
+              <div key={index}><span>{item.description} (read only)</span><strong>{formatMoney(item.quantity * item.unitPrice, draft.currency)}</strong></div>
+            ))}
             <div><span>Subtotal</span><strong>{formatMoney(subtotal, draft.currency)}</strong></div>
             <div><span>Tax</span><strong>{formatMoney(tax, draft.currency)}</strong></div>
             <div><span>Total</span><strong>{formatMoney(total, draft.currency)}</strong></div>
@@ -517,10 +532,10 @@ function InvoiceDrawer({
               <Paperclip size={17} />
               {attachments.length ? 'Add another attachment' : 'Attach'}
             </button>
-            <button className="secondary-button" type="submit">
+            <button className="secondary-button" disabled={saving} type="submit">
               Save draft
             </button>
-            <button className="primary-button" type="button" onClick={() => save(true)}>
+            <button className="primary-button" type="button" disabled={saving} onClick={() => save(true)}>
               <Send size={18} />
               Save & send
             </button>

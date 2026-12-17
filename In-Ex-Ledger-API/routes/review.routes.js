@@ -499,7 +499,7 @@ router.get("/queue", asyncRoute(async (req, res) => {
       reviewStateResult
     ] = await Promise.all([
       pool.query(
-        `SELECT t.id, t.account_id, t.category_id, t.amount, t.type, t.description, t.note, t.date,
+        `SELECT t.id, t.account_id, t.category_id, t.amount, t.type, t.description, t.description_encrypted, t.receipt_status, t.note, t.date,
                 t.currency, t.source_amount, t.exchange_rate, t.exchange_date, t.converted_amount,
                 t.tax_treatment, t.indirect_tax_amount, t.indirect_tax_recoverable, t.personal_use_pct,
                 t.review_status, t.review_notes, t.payer_name, t.tax_form_type,
@@ -540,10 +540,13 @@ router.get("/queue", asyncRoute(async (req, res) => {
         [businessId]
       ),
       pool.query(
-        `SELECT ved.*
+        `SELECT ved.*,
+              CASE WHEN ved.claim_method='actual' THEN round(coalesce(nullif(t.converted_amount,0),t.amount)*ved.business_use_pct/100,2)
+                ELSE ved.calculated_deduction END AS calculated_deduction
            FROM vehicle_expense_details ved
            JOIN transactions t ON t.id = ved.transaction_id
-          WHERE ved.business_id = $1
+          WHERE ved.business_id = $1 AND t.business_id=ved.business_id AND t.type='expense'
+            AND NOT coalesce(t.is_void,false) AND ved.tax_year=extract(year FROM t.date)
             AND t.deleted_at IS NULL
             ${startDate && endDate ? "AND t.date >= $2 AND t.date <= $3" : ""}`,
         vehicleClaimParams
@@ -596,7 +599,12 @@ router.get("/queue", asyncRoute(async (req, res) => {
     }
 
     const dataset = buildNormalizedExportDataset({
-      transactions: transactionResult.rows,
+      transactions: transactionResult.rows.map(({description_encrypted, ...row}) => ({
+        ...row,
+        description: description_encrypted ? require("../services/encryptionService").decrypt(description_encrypted) : row.description,
+        source_amount: row.source_amount ?? (Number(row.converted_amount) ? row.amount : null),
+        amount: Number(row.converted_amount) || row.amount
+      })),
       accounts: accountResult.rows,
       categories: categoryResult.rows,
       receipts: receiptResult.rows,
@@ -682,7 +690,7 @@ router.post("/issues", asyncRoute(async (req, res) => {
          review_notes, created_by_user_id, resolved_by_user_id, resolved_at
        ) VALUES (
          gen_random_uuid(), $1, $2, $3, $4, $5,
-         $6, $7, CASE WHEN $5 IN ('resolved', 'waived') THEN $7 ELSE NULL END,
+         $6, $7::uuid, CASE WHEN $5 IN ('resolved', 'waived') THEN $7::uuid ELSE NULL END,
          CASE WHEN $5 IN ('resolved', 'waived') THEN NOW() ELSE NULL END
        )
        RETURNING id, transaction_id, issue_code, issue_severity, issue_status, review_notes, resolved_at, updated_at, created_at`,
@@ -710,19 +718,21 @@ router.patch("/issues/:id", asyncRoute(async (req, res) => {
     if (!isUuid(issueId)) {
       throw new ApiError(400, "Invalid review issue ID.");
     }
-    if (issueStatus && !VALID_ISSUE_STATUSES.has(issueStatus)) {
+    if (issueStatus !== null && !VALID_ISSUE_STATUSES.has(issueStatus)) {
       throw new ApiError(400, "issue_status must be open, resolved, or waived.");
     }
 
     const result = await pool.query(
       `UPDATE transaction_review_states
           SET issue_status = COALESCE($1, issue_status),
-              review_notes = COALESCE($2, review_notes),
+              review_notes = NULLIF(COALESCE($2::text, review_notes), ''),
               resolved_by_user_id = CASE
-                WHEN COALESCE($1, issue_status) IN ('resolved', 'waived') THEN $3
+                WHEN $1::text IS NULL OR $1 = issue_status THEN resolved_by_user_id
+                WHEN COALESCE($1, issue_status) IN ('resolved', 'waived') THEN $3::uuid
                 ELSE NULL
               END,
               resolved_at = CASE
+                WHEN $1::text IS NULL OR $1 = issue_status THEN resolved_at
                 WHEN COALESCE($1, issue_status) IN ('resolved', 'waived') THEN NOW()
                 ELSE NULL
               END,
@@ -730,7 +740,7 @@ router.patch("/issues/:id", asyncRoute(async (req, res) => {
         WHERE id = $4
           AND business_id = $5
         RETURNING id, transaction_id, issue_code, issue_severity, issue_status, review_notes, resolved_at, updated_at, created_at`,
-      [issueStatus, reviewNotes || null, req.user.id, issueId, businessId]
+      [issueStatus, reviewNotes, req.user.id, issueId, businessId]
     );
     if (!result.rowCount) {
       throw new ApiError(404, "Review issue not found.");

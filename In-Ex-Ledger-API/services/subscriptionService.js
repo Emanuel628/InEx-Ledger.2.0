@@ -52,8 +52,8 @@ function resolvePastDueStartedAt(row) {
   return normalizeDate(metadata.past_due_started_at);
 }
 
-async function ensureBusinessSubscription(businessId) {
-  const existing = await pool.query(
+async function ensureBusinessSubscription(businessId, executor = pool) {
+  const existing = await executor.query(
     `SELECT id, business_id, provider, plan_code, status, stripe_customer_id,
             stripe_subscription_id, stripe_price_id, trial_started_at, trial_ends_at,
             current_period_start, current_period_end, cancel_at_period_end, canceled_at,
@@ -69,9 +69,9 @@ async function ensureBusinessSubscription(businessId) {
   }
 
   const now = new Date();
-  const trialEligible = await isTrialEligibleForBusiness(pool, businessId);
+  const trialEligible = await isTrialEligibleForBusiness(executor, businessId);
   const trialEndsAt = buildTrialEndsAt(now, DEFAULT_TRIAL_DAYS);
-  const inserted = await pool.query(
+  const inserted = await executor.query(
     `INSERT INTO business_subscriptions (
         id,
         business_id,
@@ -97,7 +97,7 @@ async function ensureBusinessSubscription(businessId) {
 
   // A concurrent request inserted the row between our SELECT and INSERT.
   // Fetch and return the row that won the race.
-  const fallback = await pool.query(
+  const fallback = await executor.query(
     `SELECT id, business_id, provider, plan_code, status, stripe_customer_id,
             stripe_subscription_id, stripe_price_id, trial_started_at, trial_ends_at,
             current_period_start, current_period_end, cancel_at_period_end, canceled_at,
@@ -217,17 +217,17 @@ function deriveEffectiveState(row) {
   };
 }
 
-async function getSubscriptionSnapshotForBusiness(businessId) {
-  const row = await ensureBusinessSubscription(businessId);
+async function getSubscriptionSnapshotForBusiness(businessId, executor = pool) {
+  const row = await ensureBusinessSubscription(businessId, executor);
   return deriveEffectiveState(row);
 }
 
-async function findBillingAnchorBusinessIdForUser(userId, preferredBusinessId = null) {
+async function findBillingAnchorBusinessIdForUser(userId, preferredBusinessId = null, executor = pool) {
   if (!userId) {
     return null;
   }
 
-  const result = await pool.query(
+  const result = await executor.query(
     `SELECT b.id
        FROM businesses b
        LEFT JOIN business_subscriptions bs
@@ -262,8 +262,8 @@ async function getSubscriptionSnapshotForUser(user) {
   return getSubscriptionSnapshotForBusiness(businessId);
 }
 
-async function updateStripeCustomerForBusiness(businessId, stripeCustomerId) {
-  await pool.query(
+async function updateStripeCustomerForBusiness(businessId, stripeCustomerId, executor = pool) {
+  await executor.query(
     `UPDATE business_subscriptions
         SET stripe_customer_id = $2,
             updated_at = NOW()
@@ -272,7 +272,7 @@ async function updateStripeCustomerForBusiness(businessId, stripeCustomerId) {
   );
 }
 
-async function syncStripeSubscriptionForBusiness(businessId, subscription) {
+async function syncStripeSubscriptionForBusiness(businessId, subscription, executor = pool) {
   const { basePriceIds, addonPriceIds, metadataByPriceId } = buildStripePriceLookup();
   const items = Array.isArray(subscription?.items?.data) ? subscription.items.data : [];
   const baseItem = items.find((item) => basePriceIds.has(item?.price?.id)) || null;
@@ -298,7 +298,7 @@ async function syncStripeSubscriptionForBusiness(businessId, subscription) {
     ? new Date(subscription.current_period_end * 1000)
     : null;
   const canceledAt = subscription?.canceled_at ? new Date(subscription.canceled_at * 1000) : null;
-  const currentSnapshot = await ensureBusinessSubscription(businessId);
+  const currentSnapshot = await ensureBusinessSubscription(businessId, executor);
   const currentMetadata =
     currentSnapshot?.metadata_json && typeof currentSnapshot.metadata_json === "object"
       ? currentSnapshot.metadata_json
@@ -311,7 +311,7 @@ async function syncStripeSubscriptionForBusiness(businessId, subscription) {
         : new Date().toISOString()
       : null;
 
-  await pool.query(
+  await executor.query(
     `UPDATE business_subscriptions
         SET plan_code = $2,
             status = $3,
@@ -384,9 +384,9 @@ async function setTrialPlanSelectionForBusiness(businessId, planCode, additional
   );
 }
 
-async function setFreePlanForBusiness(businessId) {
-  await ensureBusinessSubscription(businessId);
-  await pool.query(
+async function setFreePlanForBusiness(businessId, executor = pool) {
+  await ensureBusinessSubscription(businessId, executor);
+  await executor.query(
     `UPDATE business_subscriptions
         SET plan_code = $2,
             status = 'free',

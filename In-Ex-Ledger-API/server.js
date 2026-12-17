@@ -664,6 +664,46 @@ async function startServer() {
 
   await initializeDatabaseWithRetry();
 
+  // Existing template row locks and unique occurrence keys serialize replicas.
+  const { processDueRecurringTransactions } = require("./services/recurringTransactionsService.js");
+  const { getSubscriptionSnapshotForBusiness, hasFeatureAccess } = require("./services/subscriptionService.js");
+  const { FEATURE_KEYS } = require("./config/planCatalog.js");
+  async function scheduleDueEntries() {
+    try {
+      const { rows } = await require("./db.js").pool.query(
+        `SELECT DISTINCT business_id FROM recurring_transactions
+          WHERE active AND schedule_confirmed AND deleted_at IS NULL AND next_run_date <= CURRENT_DATE
+            AND (end_date IS NULL OR next_run_date <= end_date)`
+      );
+      for (const { business_id } of rows) {
+        try {
+          const plan = await getSubscriptionSnapshotForBusiness(business_id);
+          if (hasFeatureAccess(plan, FEATURE_KEYS.RECURRING_TRANSACTIONS)) {
+            await processDueRecurringTransactions(business_id);
+          }
+        } catch (error) {
+          logError("Recurring posting failed", { business_id, message: error.message });
+        }
+      }
+    } catch (error) {
+      logError("Recurring schedule lookup failed", { message: error.message });
+    } finally {
+      setTimeout(scheduleDueEntries, 15 * 60 * 1000).unref();
+    }
+  }
+  void scheduleDueEntries();
+  async function maintainLedger() {
+    try {
+      await require("./services/ledgerMaintenance").drain();
+      await require("./routes/billing.routes").deliverBillingNotices();
+    } catch (error) {
+      logError("Ledger maintenance will retry", { message: error.message });
+    } finally {
+      setTimeout(maintainLedger, 60000).unref();
+    }
+  }
+  void maintainLedger();
+
   server = app.listen(PORT, () => {
     logInfo(`API running on port ${PORT}`);
   });

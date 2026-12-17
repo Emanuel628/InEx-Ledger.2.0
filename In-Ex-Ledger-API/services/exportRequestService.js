@@ -23,6 +23,7 @@ function validateDateRange(range) {
   if (!startDate || !endDate) return null;
   if (!DATE_PATTERN.test(startDate) || !DATE_PATTERN.test(endDate)) return null;
   if (isNaN(new Date(startDate).getTime()) || isNaN(new Date(endDate).getTime())) return null;
+  if ([startDate, endDate].some(d => new Date(d).toISOString().slice(0,10) !== d)) return null;
   if (startDate > endDate) return null;
   return { startDate, endDate };
 }

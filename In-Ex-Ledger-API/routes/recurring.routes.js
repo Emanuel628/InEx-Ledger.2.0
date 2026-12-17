@@ -49,7 +49,7 @@ router.get("/", asyncRoute(async (req, res) => {
   const businessId = await resolveBusinessIdForUser(req.user);
 
   const result = await pool.query(
-     `SELECT id, business_id, account_id, category_id, amount, type, description, note,
+     `SELECT id, business_id, account_id, category_id, amount, type, description, note, currency, schedule_confirmed,
              cadence, start_date, next_run_date, end_date, last_run_date, cleared_default, active,
              created_at, updated_at
      FROM recurring_transactions
@@ -69,19 +69,22 @@ router.post("/", requirePlanFeature(FEATURE_KEYS.RECURRING_TRANSACTIONS), asyncR
     throw new ApiError(400, validation.message);
   }
 
+  const businessId = await resolveBusinessIdForUser(req.user);
   const client = await pool.connect();
   try {
-    const businessId = await resolveBusinessIdForUser(req.user);
     const normalized = validation.normalized;
     await client.query("BEGIN");
-    await verifyTemplateOwnership(client, businessId, normalized.accountId, normalized.categoryId);
+    await verifyTemplateOwnership(client, businessId, normalized.accountId, normalized.categoryId, normalized.type);
 
+    if (normalized.startDate < new Date().toISOString().slice(0,10) && normalized.active && req.body.confirm_backfill !== true) {
+      throw new RecurringTemplateValidationError("Review historical dates and confirm backfill before posting past entries.");
+    }
     const result = await client.query(
       `INSERT INTO recurring_transactions
         (id, business_id, account_id, category_id, amount, type, description, note,
-         cadence, start_date, next_run_date, end_date, cleared_default, active, updated_at)
+         cadence, start_date, next_run_date, end_date, cleared_default, active, currency, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
-               $9, $10, $11, $12, $13, $14, NOW())
+               $9, $10, $11, $12, $13, $14, $15, NOW())
        RETURNING *`,
       [
         crypto.randomUUID(),
@@ -94,17 +97,17 @@ router.post("/", requirePlanFeature(FEATURE_KEYS.RECURRING_TRANSACTIONS), asyncR
         normalized.note || null,
         normalized.cadence,
         normalized.startDate,
-        normalized.startDate,
+        normalized.active ? normalized.startDate : computeNextRunDateForUpdate(normalized, {}).nextRunDate,
         normalized.endDate,
         normalized.clearedDefault,
-        normalized.active
+        normalized.active, normalized.currency
       ]
     );
 
     await materializeTemplateRuns(businessId, result.rows[0].id, { client });
 
     const refreshed = await client.query(
-       `SELECT id, business_id, account_id, category_id, amount, type, description, note,
+       `SELECT id, business_id, account_id, category_id, amount, type, description, note, currency, schedule_confirmed,
                cadence, start_date, next_run_date, end_date, last_run_date, cleared_default, active,
                created_at, updated_at
        FROM recurring_transactions WHERE id = $1 AND business_id = $2 AND deleted_at IS NULL LIMIT 1`,
@@ -133,14 +136,14 @@ router.put("/:id", requirePlanFeature(FEATURE_KEYS.RECURRING_TRANSACTIONS), asyn
     throw new ApiError(400, validation.message);
   }
 
+  const businessId = await resolveBusinessIdForUser(req.user);
   const client = await pool.connect();
   try {
-    const businessId = await resolveBusinessIdForUser(req.user);
     const normalized = validation.normalized;
     await client.query("BEGIN");
 
     const existing = await client.query(
-       `SELECT id, business_id, account_id, category_id, amount, type, description, note,
+       `SELECT id, business_id, account_id, category_id, amount, type, description, note, currency, schedule_confirmed,
                cadence, start_date, next_run_date, end_date, last_run_date, cleared_default, active,
                created_at, updated_at
        FROM recurring_transactions
@@ -154,7 +157,7 @@ router.put("/:id", requirePlanFeature(FEATURE_KEYS.RECURRING_TRANSACTIONS), asyn
       throw new ApiError(404, "Recurring transaction not found.");
     }
 
-    await verifyTemplateOwnership(client, businessId, normalized.accountId, normalized.categoryId);
+    await verifyTemplateOwnership(client, businessId, normalized.accountId, normalized.categoryId, normalized.type);
     const scheduling = computeNextRunDateForUpdate(normalized, existing.rows[0]);
 
     const result = await client.query(
@@ -170,7 +173,7 @@ router.put("/:id", requirePlanFeature(FEATURE_KEYS.RECURRING_TRANSACTIONS), asyn
            next_run_date = $9,
            end_date = $10,
            cleared_default = $11,
-           active = $12,
+           active = $12, currency = COALESCE($15,currency), schedule_confirmed = true,
            updated_at = NOW()
        WHERE id = $13 AND business_id = $14 AND deleted_at IS NULL
        RETURNING *`,
@@ -188,14 +191,14 @@ router.put("/:id", requirePlanFeature(FEATURE_KEYS.RECURRING_TRANSACTIONS), asyn
         normalized.clearedDefault,
         scheduling.active,
         req.params.id,
-        businessId
+        businessId, normalized.currency
       ]
     );
 
     await materializeTemplateRuns(businessId, req.params.id, { client });
 
     const refreshed = await client.query(
-      `SELECT id, business_id, account_id, category_id, amount, type, description, note,
+      `SELECT id, business_id, account_id, category_id, amount, type, description, note, currency, schedule_confirmed,
               cadence, start_date, next_run_date, end_date, last_run_date, cleared_default, active,
               created_at, updated_at
        FROM recurring_transactions
@@ -275,7 +278,7 @@ router.post("/:id/run", requirePlanFeature(FEATURE_KEYS.RECURRING_TRANSACTIONS),
     }
 
     const template = await pool.query(
-       `SELECT id, business_id, account_id, category_id, amount, type, description, note,
+       `SELECT id, business_id, account_id, category_id, amount, type, description, note, currency, schedule_confirmed,
                cadence, start_date, next_run_date, end_date, last_run_date, cleared_default, active,
                created_at, updated_at
        FROM recurring_transactions WHERE id = $1 AND business_id = $2 AND deleted_at IS NULL LIMIT 1`,
@@ -392,7 +395,7 @@ router.get("/upcoming", asyncRoute(async (req, res) => {
   const cutoff = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
   const templatesResult = await pool.query(
-    `SELECT id, description, cadence, next_run_date, end_date, account_id,
+    `SELECT id, description, cadence, start_date, next_run_date, end_date, account_id,
             category_id, type, amount, active
       FROM recurring_transactions
       WHERE business_id = $1 AND active = true AND deleted_at IS NULL

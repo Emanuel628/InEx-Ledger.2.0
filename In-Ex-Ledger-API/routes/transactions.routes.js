@@ -32,7 +32,6 @@ const { evaluateUsageLimitEmails } = require("../services/usageLimitEmailService
 const {
   createImportBatch,
   finalizeImportBatch,
-  findDuplicateCandidates,
   listImportBatches,
   getImportBatch,
   revertImportBatch
@@ -325,7 +324,7 @@ function validateTransactionPayload(payload, fallbackCurrency = "USD") {
     return { valid: false, message: "amount is required" };
   }
 
-  const normalizedAmount = Number.parseFloat(amount);
+  const normalizedAmount = Number(amount);
   if (!Number.isFinite(normalizedAmount)) {
     return { valid: false, message: "amount must be a number" };
   }
@@ -441,6 +440,8 @@ async function assertUnlockedBusinessDates(businessId, ...dates) {
 }
 
 function toTransactionMutationApiError(err, fallbackMessage) {
+  if (err?.code === "23514" && err.message.includes("vehicle claim")) return new ApiError(409, "Resolve the linked vehicle claim before changing year or type.");
+  if (err?.constraint === "transaction_category_kind") return new ApiError(400, "Category type mismatch.");
   if (err instanceof AccountingPeriodLockedError) {
     return new ApiError(err.status, err.message, {
       code: err.code,
@@ -513,40 +514,73 @@ router.get("/", asyncRoute(async (req, res) => {
     throw new ApiError(400, filters.error);
   }
 
+  // Resolve protected description matches within the user's business scope.
+  // Only ids reach SQL so counts and pages use the same predicate.
+  if (filters.search) {
+    const scopeFilter = buildTransactionListWhereClause(scope.businessIds, { ...filters, search: "" });
+    const needle = filters.search.toLowerCase();
+    filters.descriptionIds = [];
+    let cursor = null;
+    do {
+      if (req.aborted || res.destroyed) return;
+      const page = await pool.query(
+        `SELECT t.id, t.description_encrypted FROM transactions t
+           LEFT JOIN accounts a ON a.id = t.account_id
+           LEFT JOIN categories c ON c.id = t.category_id
+          WHERE ${scopeFilter.whereSql} AND t.description_encrypted IS NOT NULL
+            AND ($${scopeFilter.params.length + 1}::uuid IS NULL OR t.id > $${scopeFilter.params.length + 1})
+          ORDER BY t.id LIMIT 500`,
+        [...scopeFilter.params, cursor]
+      );
+      for (const row of page.rows) {
+        if (String(tryDecrypt(row.description_encrypted) || "").toLowerCase().includes(needle)) {
+          filters.descriptionIds.push(row.id);
+        }
+      }
+      cursor = page.rows.length === 500 ? page.rows.at(-1).id : null;
+    } while (cursor);
+  }
   const { whereSql, params: filterParams } = buildTransactionListWhereClause(scope.businessIds, filters);
-  const reviewSourceQuery = buildTransactionReviewSourceQuery(whereSql, filterParams);
-  const reviewSourceResult = await pool.query(reviewSourceQuery.sql, reviewSourceQuery.params);
+  // Bound the work per database read without dropping older review matches.
+  const reviewSummary = buildReviewSummary([]);
+  const reviewFilteredIds = [];
+  let after = null;
+  do {
+    const predicate = after ? whereSql + " AND t.id > $" + (filterParams.length + 1) + "::uuid" : whereSql;
+    const page = buildTransactionReviewSourceQuery(predicate, after ? [...filterParams, after] : filterParams);
+    const { rows } = await pool.query(page.sql + " LIMIT 2000", page.params);
+    const counts = buildReviewSummary(rows);
+    for (const key of Object.keys(counts)) reviewSummary[key] += counts[key];
+    if (filters.review) {
+      for (const row of rows) if (matchesReviewFilter(row, filters.review)) reviewFilteredIds.push(row.id);
+    }
+    after = rows.length === 2000 ? rows.at(-1).id : null;
+    if (req.aborted || res.destroyed) return;
+  } while (after);
 
-    const reviewSourceRows = reviewSourceResult.rows || [];
-    const reviewSummary = buildReviewSummary(reviewSourceRows);
-    const reviewFilteredRows = filters.review
-      ? reviewSourceRows.filter((row) => matchesReviewFilter(row, filters.review))
-      : reviewSourceRows;
-    const reviewFilteredIds = reviewFilteredRows.map((row) => row.id);
+  const { whereSql: finalWhereSql, params: finalFilterParams } = buildFinalTransactionWhereClause(
+    whereSql,
+    filterParams,
+    filters.review,
+    reviewFilteredIds
+  );
 
-    const { whereSql: finalWhereSql, params: finalFilterParams } = buildFinalTransactionWhereClause(
-      whereSql,
-      filterParams,
-      filters.review,
-      reviewFilteredIds
-    );
+  const listQuery = buildTransactionListQuery(
+    finalWhereSql,
+    finalFilterParams,
+    filters.limit,
+    filters.offset,
+    TRANSACTION_JOIN_CLAUSE_SQL
+  );
+  const result = await pool.query(listQuery.sql, listQuery.params);
 
-    const listQuery = buildTransactionListQuery(
-      finalWhereSql,
-      finalFilterParams,
-      filters.limit,
-      filters.offset,
-      TRANSACTION_JOIN_CLAUSE_SQL
-    );
-    const result = await pool.query(listQuery.sql, listQuery.params);
+  const summaryQuery = buildTransactionSummaryQuery(finalWhereSql, finalFilterParams);
+  const summaryResult = await pool.query(summaryQuery.sql, summaryQuery.params);
 
-    const summaryQuery = buildTransactionSummaryQuery(finalWhereSql, finalFilterParams);
-    const summaryResult = await pool.query(summaryQuery.sql, summaryQuery.params);
-
-    const summaryRow = summaryResult.rows[0] || {};
-    const total = filters.review
-      ? reviewFilteredRows.length
-      : Number(summaryRow.transaction_count || 0);
+  const summaryRow = summaryResult.rows[0] || {};
+  const total = filters.review
+    ? reviewFilteredIds.length
+    : Number(summaryRow.transaction_count || 0);
 
   res.status(200).json({
     data: result.rows.map(decryptTransactionRow),
@@ -795,7 +829,7 @@ router.put("/:id", asyncRoute(async (req, res) => {
 
     // Verify the original transaction exists and belongs to this business
     const originalResult = await pool.query(
-      `SELECT id, date, type, category_id, import_source, merchant_name, category_guess,
+      `SELECT id, date, type, amount, exchange_rate, converted_amount, category_id, import_source, merchant_name, category_guess,
               COALESCE(description, description_encrypted) AS description
          FROM transactions
         WHERE id = $1 AND business_id = $2 AND is_adjustment = false AND deleted_at IS NULL`,
@@ -803,6 +837,12 @@ router.put("/:id", asyncRoute(async (req, res) => {
     );
     if (originalResult.rowCount === 0) {
       throw new ApiError(404, "Transaction not found.");
+    }
+    const previous = originalResult.rows[0];
+    if (Number(previous.amount) !== amount &&
+        (previous.exchange_rate != null || (Number(previous.converted_amount) > 0 && Number(previous.converted_amount) !== Number(previous.amount))) &&
+        validation.normalized.converted_amount == null) {
+      throw new ApiError(409, "Provide an updated currency conversion before changing this amount.");
     }
     await assertUnlockedBusinessDates(businessId, originalResult.rows[0].date, date);
 
@@ -834,22 +874,22 @@ router.put("/:id", asyncRoute(async (req, res) => {
                 description_encrypted   = $7,
                 date                    = $8,
                 note                    = $9,
-                currency                = $10,
-                source_amount           = $11,
-                exchange_rate           = $12,
-                exchange_date           = $13,
-                converted_amount        = $14,
-                tax_treatment           = $15,
-                indirect_tax_amount     = $16,
-                indirect_tax_recoverable= $17,
-                personal_use_pct        = $18,
-                review_status           = $19,
-                review_notes            = $20,
-                payer_name              = $21,
-                tax_form_type           = $22,
-                category_mapping_reason = $23,
-                category_mapping_confidence = $24,
-                category_mapping_rule_id = $25,
+                currency = CASE WHEN 'currency' = ANY($29::text[]) THEN $10 ELSE currency END,
+                source_amount = CASE WHEN 'source_amount' = ANY($29::text[]) THEN $11 ELSE source_amount END,
+                exchange_rate = CASE WHEN 'exchange_rate' = ANY($29::text[]) THEN $12 ELSE exchange_rate END,
+                exchange_date = CASE WHEN 'exchange_date' = ANY($29::text[]) THEN $13 ELSE exchange_date END,
+                converted_amount = CASE WHEN 'converted_amount' = ANY($29::text[]) OR amount IS DISTINCT FROM $3 OR 'source_amount' = ANY($29::text[]) OR 'exchange_rate' = ANY($29::text[]) THEN $14 ELSE converted_amount END,
+                tax_treatment = CASE WHEN 'tax_treatment' = ANY($29::text[]) OR type IS DISTINCT FROM $4 THEN $15 ELSE tax_treatment END,
+                indirect_tax_amount = CASE WHEN 'indirect_tax_amount' = ANY($29::text[]) THEN $16 ELSE indirect_tax_amount END,
+                indirect_tax_recoverable = CASE WHEN 'indirect_tax_recoverable' = ANY($29::text[]) THEN $17 ELSE indirect_tax_recoverable END,
+                personal_use_pct = CASE WHEN 'personal_use_pct' = ANY($29::text[]) THEN $18 ELSE personal_use_pct END,
+                review_status = CASE WHEN 'review_status' = ANY($29::text[]) THEN $19 ELSE review_status END,
+                review_notes = CASE WHEN 'review_notes' = ANY($29::text[]) THEN $20 ELSE review_notes END,
+                payer_name = CASE WHEN 'payer_name' = ANY($29::text[]) OR type IS DISTINCT FROM $4 THEN $21 ELSE payer_name END,
+                tax_form_type = CASE WHEN 'tax_form_type' = ANY($29::text[]) OR type IS DISTINCT FROM $4 THEN $22 ELSE tax_form_type END,
+                category_mapping_reason = CASE WHEN category_id IS DISTINCT FROM $2 OR type IS DISTINCT FROM $4 THEN $23 ELSE category_mapping_reason END,
+                category_mapping_confidence = CASE WHEN category_id IS DISTINCT FROM $2 OR type IS DISTINCT FROM $4 THEN $24 ELSE category_mapping_confidence END,
+                category_mapping_rule_id = CASE WHEN category_id IS DISTINCT FROM $2 OR type IS DISTINCT FROM $4 THEN $25 ELSE category_mapping_rule_id END,
                 adjusted_by_id          = $26,
                 adjusted_at             = NOW()
           WHERE id = $27
@@ -890,7 +930,8 @@ router.put("/:id", asyncRoute(async (req, res) => {
         null,
         req.user.id,
         req.params.id,
-        businessId
+        businessId,
+        Object.keys(req.body)
       ]
     );
 
@@ -903,7 +944,7 @@ router.put("/:id", asyncRoute(async (req, res) => {
       && ["csv", "plaid"].includes(String(originalTxn.import_source || "").toLowerCase())
       && mappedCategoryId
       && mappedCategoryId !== originalTxn.category_id
-      && ["ready", "matched", "locked"].includes(String(validation.normalized.review_status || "ready"))
+      && ["ready", "matched", "locked"].includes(String(result.rows[0].review_status || ""))
     ) {
       const ruleTxn = {
         type,
@@ -1038,7 +1079,7 @@ router.delete("/:id", asyncRoute(async (req, res) => {
       businessId,
       transactionId: req.params.id,
       userId: req.user.id,
-      reason: req.body?.reason || null
+      reason: "manual_delete"
     });
 
     if (!archived) {
@@ -1067,7 +1108,7 @@ router.post("/undo-delete", asyncRoute(async (req, res) => {
           AND deleted_at IS NOT NULL
           AND (is_void = true OR is_void IS NULL)
           AND (is_adjustment = false OR is_adjustment IS NULL)
-          AND deleted_reason IS DISTINCT FROM 'bulk_delete_all'
+          AND deleted_reason = 'manual_delete'
         ORDER BY deleted_at DESC, voided_at DESC, created_at DESC
         LIMIT $2`,
       [businessId, TRANSACTION_UNDO_STACK_LIMIT]
@@ -1527,8 +1568,8 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
         return categoryId;
       }
       const existing = await db.query(
-        "SELECT id, color, tax_map_us, tax_map_ca FROM categories WHERE business_id = $1 AND lower(name) = lower($2) LIMIT 1",
-        [businessId, name]
+        "SELECT id, color, tax_map_us, tax_map_ca FROM categories WHERE business_id = $1 AND lower(name) = lower($2) AND kind=$3 LIMIT 1",
+        [businessId, name, kind]
       );
       if (existing.rowCount) {
         const row = existing.rows[0];
@@ -1553,8 +1594,8 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
       );
       if (!result.rowCount) {
         result = await db.query(
-          "SELECT id, color, tax_map_us, tax_map_ca FROM categories WHERE business_id = $1 AND lower(name) = lower($2) LIMIT 1",
-          [businessId, name]
+          "SELECT id, color, tax_map_us, tax_map_ca FROM categories WHERE business_id = $1 AND lower(name) = lower($2) AND kind=$3 LIMIT 1",
+          [businessId, name, kind]
         );
       }
       const row = result.rows[0] || null;
@@ -1588,6 +1629,7 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
     // is never silently truncated — the user is asked to narrow the date range
     // or upgrade. Splitting one CSV into several files cannot bypass the cap
     // because the limit is a monthly usage cap, not a per-upload cap.
+    const duplicateRows = new Set();
     const csvValidRowCount = await countImportableCsvRows(rowsToProcess, cols, {
       client,
       businessId,
@@ -1595,6 +1637,7 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
       filterStartDate,
       filterEndDate,
       skipDuplicates,
+      duplicateRows,
       lockState
     });
     await assertCanImportCsvRows(client, businessId, csvValidRowCount, { subscription });
@@ -1661,22 +1704,9 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
         continue;
       }
 
-      if (skipDuplicates) {
-        const candidates = await findDuplicateCandidates(client, {
-          businessId,
-          accountId,
-          date,
-          amount,
-          type,
-          description,
-          merchantName,
-          categoryGuess,
-          dateWindowDays: 2
-        });
-        if (candidates.length > 0) {
-          results.duplicates++;
-          continue;
-        }
+      if (duplicateRows.has(i)) {
+        results.duplicates++;
+        continue;
       }
 
       const detectedCategory = categorizeImportedTransaction({
@@ -1714,6 +1744,7 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
       const taxTreatment = type === "income" ? "income" : "operating";
       const reviewStatus = resolveCsvImportReviewStatus(detectedCategory);
 
+      await client.query("SAVEPOINT csv_row");
       try {
         await client.query(
           `INSERT INTO transactions
@@ -1743,8 +1774,12 @@ router.post("/import/csv", csvUpload.single("file"), asyncRoute(async (req, res)
             mappingMeta.mappingRuleId
           ]
         );
+        await client.query("RELEASE SAVEPOINT csv_row");
         results.imported++;
       } catch (insertErr) {
+        await client.query("ROLLBACK TO SAVEPOINT csv_row");
+        await client.query("RELEASE SAVEPOINT csv_row");
+        if (!/^(22|23)/.test(insertErr.code || "")) throw insertErr;
         const reason = `Row ${i + 2}: ${insertErr.message}`;
         results.errors.push({ row: i + 2, reason });
         results.skipped_rows.push({
